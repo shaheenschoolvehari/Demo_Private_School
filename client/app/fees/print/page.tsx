@@ -1,5 +1,5 @@
 'use client';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
     'July', 'August', 'September', 'October', 'November', 'December'];
@@ -62,13 +62,7 @@ function OldVoucherSlip({ v, serial, month, year, school, filterClassId }: { v: 
     let membersSource = v.family_members && v.family_members.length > 0
         ? [...v.family_members]
         : allStudents.map(s => ({ ...s, class_id: s.c_class_id }));
-    if (filterClassId && v.voucher_type === 'family') {
-        membersSource.sort((a, b) => {
-            const aMatch = (a as any).class_id?.toString() === filterClassId ? 0 : 1;
-            const bMatch = (b as any).class_id?.toString() === filterClassId ? 0 : 1;
-            return aMatch - bMatch;
-        });
-    }
+    // Seniority order strictly preserved on voucher (Lead student always in Row 1)
     const baseStudents: StudentRow[] = membersSource.map(m => ({
         first_name: m.first_name,
         last_name: m.last_name,
@@ -192,13 +186,7 @@ function VoucherSlip({ v, serial, month, year, school, filterClassId }: { v: Vou
             class_id: s.c_class_id
         }));
 
-    if (filterClassId && v.voucher_type === 'family') {
-        membersSource.sort((a, b) => {
-            const aMatch = (a as any).class_id?.toString() === filterClassId ? 0 : 1;
-            const bMatch = (b as any).class_id?.toString() === filterClassId ? 0 : 1;
-            return aMatch - bMatch;
-        });
-    }
+    // Seniority order strictly preserved on voucher (Lead student always in Row 1)
 
     const rawStudentRows = membersSource.map(m => ({
         name: `${m.first_name || ''} ${m.last_name || ''}`.trim(),
@@ -215,11 +203,44 @@ function VoucherSlip({ v, serial, month, year, school, filterClassId }: { v: Vou
     let lateFineAmount = 0;
     let fineAfterDay = (v.primary as any).fine_after_day || null;
 
+    const isLateFineHead = (headName: string, fineDay?: any) => {
+        if (fineDay && parseInt(fineDay, 10) > 0) return true;
+        const hn = (headName || '').trim().toLowerCase();
+        return (
+            hn === 'fine' ||
+            hn === 'late' ||
+            hn.includes('late fee') ||
+            hn.includes('late fine') ||
+            hn.includes('late payment') ||
+            hn.includes('after due')
+        );
+    };
+
+    const SYSTEM_BOILERPLATE_NOTES = [
+        'carried forward arrears',
+        'trusted category',
+        'waived off',
+        'adjusted from previous advance',
+        'adjusted from advance wallet',
+        'deferred mid-month adjustment',
+        'reactivation charge',
+        'collected in class',
+        'past arrears'
+    ];
+
+    const getDisplayNoteSuffix = (noteRaw?: string | null) => {
+        const n = (noteRaw || '').trim();
+        if (!n) return '';
+        const lower = n.toLowerCase();
+        if (SYSTEM_BOILERPLATE_NOTES.some(b => lower.includes(b))) return '';
+        return n.length > 36 ? `${n.slice(0, 33)}...` : n;
+    };
+
     const itemMap = new Map<string, number>();
 
     for (const item of (v.primary.line_items || [])) {
         const rawName = (item.head_name || '').trim();
-        const isFine = rawName.toLowerCase().includes('late') || rawName.toLowerCase().includes('fine');
+        const isFine = isLateFineHead(rawName, (item as any).fine_after_day);
         const amt = parseFloat(item.amount as any) || 0;
 
         if (isFine) {
@@ -231,16 +252,22 @@ function VoucherSlip({ v, serial, month, year, school, filterClassId }: { v: Vou
         const displayName = rawName.replace(/Family Monthly Fee/i, 'Monthly Fee');
         const isTuition = displayName.toLowerCase().includes('monthly fee') || displayName.toLowerCase().includes('tuition');
         const isPb = displayName.toLowerCase().includes('previous balance') || displayName.toLowerCase().includes('opening balance');
-        
+        const isAdvAdj = displayName.toLowerCase().includes('advance fee adjusted');
+        const noteLower = (item.note || '').toLowerCase();
+        const isCarried = (item as any).is_carried_forward === true || (
+            (item as any).is_carried_forward == null && (noteLower.includes('carried forward') || noteLower.includes('arrears'))
+        );
+
         let desc = displayName;
         if (isPb) {
             desc = 'Previous Balance';
         } else if (isTuition) {
             desc = displayName.includes('(') ? displayName : `${displayName} (${monthName})`;
-        } else if ((item as any).is_carried_forward || item.note?.toLowerCase().includes('carried') || item.note?.toLowerCase().includes('arrears')) {
+        } else if (isCarried) {
             desc = `${displayName} (Arrears)`;
         } else {
-            desc = displayName;
+            const cleanSuffix = !isAdvAdj ? getDisplayNoteSuffix(item.note) : '';
+            desc = cleanSuffix ? `${displayName} (${cleanSuffix})` : displayName;
         }
 
         itemMap.set(desc, (itemMap.get(desc) || 0) + amt);
@@ -273,8 +300,7 @@ function VoucherSlip({ v, serial, month, year, school, filterClassId }: { v: Vou
         regularFeeItems.push({ desc: 'Amount Already Paid', amount: -totalPaid });
     }
 
-    const maxSlots = lateFineAmount > 0 ? 3 : MAX_FEES;
-    const feeRows = regularFeeItems.slice(0, maxSlots);
+    const feeRows = [...regularFeeItems];
     while (feeRows.length < (lateFineAmount > 0 ? 2 : MIN_FEES)) {
         feeRows.push({ desc: '', amount: 0 });
     }
@@ -291,9 +317,9 @@ function VoucherSlip({ v, serial, month, year, school, filterClassId }: { v: Vou
     const pendingMonths = v.pending_months_count || (v.primary as any).pending_months_count || 1;
 
     const studentCount = Math.max(MIN_STUDENTS, Math.min(rawStudentRows.length, MAX_STUDENTS));
-    const feeCount = Math.max(MIN_FEES, Math.min(feeRows.length, MAX_FEES));
+    const feeCount = Math.max(MIN_FEES, feeRows.length);
     const extraRows = (studentCount - MIN_STUDENTS) + (feeCount - MIN_FEES) + (lateFineAmount > 0 ? 2 : 0) + (pendingMonths >= 2 ? 1 : 0);
-    const compactClass = extraRows >= 2 ? ' table-compact' : '';
+    const compactClass = extraRows >= 5 ? ' table-ultra-compact' : (extraRows >= 2 ? ' table-compact' : '');
 
     const schoolName = school.school_name || 'Falcon School System';
     const schoolAddress = school.school_address || '83/M Madina Colony Vehari';
@@ -389,12 +415,18 @@ function VoucherSlip({ v, serial, month, year, school, filterClassId }: { v: Vou
                 )}
 
                 <div className="rules-box">
-                    <span className="rule-line">1. Fee must be paid before the due date.</span>
-                    <span className="rule-line">2. A fine/late fee will apply after {fineCutoffDateStr !== '--' ? fineCutoffDateStr : 'the due date'}.</span>
-                    <span className="rule-line">3. Fee must be deposited only at the school-designated bank/counter.</span>
-                    <span className="rule-line">4. Fee once paid is non-refundable under any circumstances.</span>
+                    <div className="rules-title">Rules &amp; Instructions</div>
+                    <span className="rule-line">1. Please bring your fee voucher when submitting the fee.</span>
+                    <span className="rule-line">2. Fee must be paid on or before the 10th of each month.</span>
+                    <span className="rule-line">3. Fee must be paid at the school fee office only.</span>
+                    <span className="rule-line">4. Late payment may result in a fine.</span>
+                    <span className="rule-line">5. Please keep the payment receipt safe.</span>
                 </div>
                 <div className="filler"></div>
+                <div className="dev-branding">
+                    <div className="dev-title">Software Designed &amp; Developed by <strong>FALCON SWIFT PVT. LTD.</strong></div>
+                    <div className="dev-contact">Website: www.falconswift.online &bull; Contact: 03208624173, 03263392082</div>
+                </div>
             </div>
         </div>
     );
@@ -408,9 +440,7 @@ function VoucherCard({ v, idx, selected, onToggle, filterClassId }: { v: Voucher
         ? v.family_members
         : [v.primary, ...v.siblings];
 
-    const displayPrimary = (filterClassId && isFam && v.family_members && v.family_members.length > 0)
-        ? (v.family_members.find(m => m.class_id?.toString() === filterClassId) || v.primary)
-        : v.primary;
+    const displayPrimary = v.primary;
 
     return (
         <div className={`card border-0 shadow-sm mb-2${selected ? ' border border-primary' : ''}`}
@@ -482,8 +512,24 @@ export default function PrintSlipsPage() {
     const [markingPrinted, setMarkingPrinted] = useState(false);
     const [message, setMessage] = useState<{ type: 'success' | 'danger'; text: string } | null>(null);
     const [printing, setPrinting] = useState(false);
+    const urlDeepLinkRef = useRef<{ month: string; year: string; classId: string } | null>(null);
+    const hasAutoLoadedRef = useRef(false);
 
     useEffect(() => {
+        let initialUrlYear = '';
+        if (typeof window !== 'undefined') {
+            const usp = new URLSearchParams(window.location.search);
+            const qM = usp.get('month') || '';
+            const qY = usp.get('year') || '';
+            const qC = usp.get('class_id') || '';
+            if (qM || qY || qC) {
+                urlDeepLinkRef.current = { month: qM, year: qY, classId: qC };
+                if (qY) { setYear(qY); initialUrlYear = qY; }
+                if (qM) setMonth(qM);
+                if (qC) setClassId(qC);
+            }
+        }
+
         fetch(`${API}/academic`).then(r => r.json()).then(setClasses).catch(() => { });
         fetch(`${API}/academic/years`).then(r => r.json()).then(data => {
             if (Array.isArray(data)) {
@@ -500,7 +546,7 @@ export default function PrintSlipsPage() {
                 setActiveYear(data);
                 setSelectedAcademicYear(data.id.toString());
                 const startY = data.start_date ? new Date(data.start_date).getFullYear().toString() : (data.year_name ? data.year_name.split('-')[0].trim() : new Date().getFullYear().toString());
-                if (startY && !isNaN(parseInt(startY))) {
+                if (!initialUrlYear && startY && !isNaN(parseInt(startY))) {
                     setYear(startY);
                 }
             }
@@ -534,7 +580,11 @@ export default function PrintSlipsPage() {
             .then(data => {
                 if (data.months) {
                     setAvailableMonths(data.months);
-                    if (data.months.length > 0) {
+                    const deepMonth = urlDeepLinkRef.current?.month;
+                    if (deepMonth && data.months.some((m: AvailableMonth) => m.months.includes(parseInt(deepMonth)))) {
+                        const matched = data.months.find((m: AvailableMonth) => m.months.includes(parseInt(deepMonth)));
+                        if (matched) setMonth(matched.value);
+                    } else if (data.months.length > 0) {
                         const currentM = (new Date().getMonth() + 1).toString();
                         const isCurrentValid = data.months.some((m: AvailableMonth) => m.months.includes(parseInt(currentM)));
                         if (!isCurrentValid) {
@@ -550,6 +600,14 @@ export default function PrintSlipsPage() {
             })
             .catch(() => { });
     }, [year, selectedAcademicYear, activeYear]);
+
+    useEffect(() => {
+        if (urlDeepLinkRef.current?.month && month && year && !hasAutoLoadedRef.current) {
+            hasAutoLoadedRef.current = true;
+            loadQueue();
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [month, year, selectedAcademicYear]);
 
     const loadQueue = async () => {
         if (!month || !year) {
@@ -572,7 +630,7 @@ export default function PrintSlipsPage() {
                 if (numMatch) return parseInt(numMatch[1], 10);
                 if (name.includes('prep') || name.includes('kg') || name.includes('kindergarten')) return 0;
                 if (name.includes('nursery')) return -1;
-                if (name.includes('play') || name.includes('pg') || name.includes('daycare') || name.includes('montessori')) return -2;
+                if (name.includes('reception') || name.includes('play') || name.includes('pg') || name.includes('daycare') || name.includes('montessori')) return -2;
                 return typeof classId === 'number' ? classId : 0;
             };
 
@@ -860,6 +918,31 @@ export default function PrintSlipsPage() {
             height: 4.5mm;
             padding: 0.35mm 1mm;
         }
+        .voucher.table-ultra-compact .students-table,
+        .voucher.table-ultra-compact .fee-table {
+            font-size: 8.6pt;
+        }
+        .voucher.table-ultra-compact .students-table th,
+        .voucher.table-ultra-compact .students-table td,
+        .voucher.table-ultra-compact .fee-table th,
+        .voucher.table-ultra-compact .fee-table td {
+            height: 3.7mm;
+            padding: 0.2mm 0.8mm;
+        }
+        .voucher.table-ultra-compact .rules-box {
+            font-size: 7.5pt;
+            line-height: 1.18;
+            margin-top: 0.4mm;
+            padding-top: 0.4mm;
+        }
+        .voucher.table-ultra-compact .rules-box .rules-title {
+            font-size: 7.9pt;
+            margin-bottom: 0.2mm;
+        }
+        .voucher.table-ultra-compact .dev-branding {
+            margin-top: 0.5mm;
+            padding-top: 0.6mm;
+        }
 
         .students-table th:nth-child(1), .students-table td:nth-child(1) { width: 37%; text-align: center; }
         .students-table th:nth-child(2), .students-table td:nth-child(2) { width: 37%; text-align: center; }
@@ -878,9 +961,15 @@ export default function PrintSlipsPage() {
             flex: 0 0 auto;
             padding-top: 0.8mm;
             margin-top: 0.8mm;
-            font-size: 8.8pt;
-            line-height: 1.35;
+            font-size: 8.1pt;
+            line-height: 1.28;
             border-top: 1pt dashed #000;
+        }
+        .rules-box .rules-title {
+            font-size: 8.5pt;
+            font-weight: bold;
+            margin-bottom: 0.35mm;
+            text-decoration: underline;
         }
         .rules-box .rule-line { display: block; }
 
@@ -906,7 +995,30 @@ export default function PrintSlipsPage() {
             font-size: 7.5pt;
         }
 
-        .filler { flex: 1 1 auto; }
+        .filler { flex: 1 1 auto; min-height: 0.5mm; }
+
+        .dev-branding {
+            flex: 0 0 auto;
+            margin-top: 1mm;
+            padding-top: 1mm;
+            border-top: 0.75pt dashed #555;
+            text-align: center;
+            color: #111;
+            line-height: 1.25;
+        }
+        .dev-branding .dev-title {
+            font-size: 6.7pt;
+            letter-spacing: 0.1px;
+        }
+        .dev-branding .dev-title strong {
+            font-weight: bold;
+            letter-spacing: 0.25px;
+        }
+        .dev-branding .dev-contact {
+            font-size: 6.3pt;
+            margin-top: 0.25mm;
+            letter-spacing: 0.1px;
+        }
     `;
 
     // ── Print layout (replaces entire page content while printing) ──────────
