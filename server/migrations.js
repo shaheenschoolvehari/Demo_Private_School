@@ -455,11 +455,45 @@ async function runEssentialMigrations() {
         `);
 
 
-        // 13. Priority Setting — class_order & section_order columns
-        console.log("   → Checking class_order and section_order columns...");
+        // 13. Priority Setting & Employee Attendance Toggle & Reactivation Support
+        console.log("   → Checking class_order, section_order, reactivation & employee attendance columns...");
         await client.query(`
             ALTER TABLE classes ADD COLUMN IF NOT EXISTS class_order INTEGER;
             ALTER TABLE sections ADD COLUMN IF NOT EXISTS section_order INTEGER;
+
+            ALTER TABLE monthly_fee_slips ADD COLUMN IF NOT EXISTS generation_source VARCHAR(50) DEFAULT 'batch';
+            ALTER TABLE monthly_fee_slips ADD COLUMN IF NOT EXISTS notes TEXT;
+
+            CREATE TABLE IF NOT EXISTS pending_family_adjustments (
+                adjustment_id SERIAL PRIMARY KEY,
+                family_id VARCHAR(50),
+                student_id INTEGER REFERENCES students(student_id) ON DELETE CASCADE,
+                academic_year_id INTEGER REFERENCES academic_years(id),
+                target_month INTEGER,
+                target_year INTEGER,
+                head_id INTEGER REFERENCES fee_heads(head_id),
+                head_name VARCHAR(255) NOT NULL,
+                amount NUMERIC(10, 2) NOT NULL CHECK (amount >= 0),
+                reason TEXT,
+                source_slip_id INTEGER,
+                status VARCHAR(30) DEFAULT 'pending',
+                applied_slip_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                applied_at TIMESTAMP,
+                is_carried_forward BOOLEAN NOT NULL DEFAULT FALSE
+            );
+
+            ALTER TABLE pending_family_adjustments
+                ADD COLUMN IF NOT EXISTS is_carried_forward BOOLEAN NOT NULL DEFAULT FALSE;
+
+            CREATE INDEX IF NOT EXISTS idx_pending_fam_adj_lookup
+            ON pending_family_adjustments (status, family_id, student_id);
+
+            -- Employee Attendance Recording Toggle (preserve historical records, exclude from future lists when disabled)
+            ALTER TABLE employees
+                ADD COLUMN IF NOT EXISTS record_attendance BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE employees
+                ADD COLUMN IF NOT EXISTS attendance_disabled_at DATE;
         `);
         const { syncAllSequences } = require('./utils/sequenceSync');
         await syncAllSequences(client);
