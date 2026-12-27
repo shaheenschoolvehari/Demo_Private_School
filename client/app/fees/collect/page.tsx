@@ -44,11 +44,55 @@ interface SlipRow {
     issue_date: string | null;
     month: number;
     year: number;
-    line_items: { item_id: number; head_name: string; amount: number; paid_amount?: number; note?: string }[];
+    line_items: { 
+        item_id: number; 
+        head_name: string; 
+        amount: number; 
+        paid_amount?: number; 
+        note?: string;
+        class_collected_amount?: number;
+        class_collected_students?: {
+            student_id: number;
+            name: string;
+            admission_no?: string;
+            class_name?: string;
+            amount: number;
+            collector_name?: string;
+            collection_date?: string;
+        }[];
+        original_amount?: number;
+        head_id?: number | null;
+        is_carried_forward?: boolean;
+        is_waived?: boolean;
+        fine_after_day?: number | null;
+        head_type?: string | null;
+    }[];
+    pending_adjustments?: {
+        adjustment_id: number;
+        head_id?: number | null;
+        head_name: string;
+        amount: number;
+        reason?: string | null;
+        target_month?: number | null;
+        target_year?: number | null;
+        target_first_name?: string | null;
+        target_last_name?: string | null;
+    }[];
     family_members?: { student_id: number; first_name: string; last_name: string; class_name: string; admission_no: string; section_name?: string; father_name?: string; }[];
     academic_year_id?: number;
     academic_year_name?: string;
     is_active_year?: boolean;
+    class_collected_amount?: number;
+    class_collected_students?: {
+        student_id: number;
+        name: string;
+        admission_no?: string;
+        class_name?: string;
+        amount: number;
+        collector_name?: string;
+        collection_date?: string;
+    }[];
+    original_total_amount?: number;
 }
 interface Stats {
     total_students: number; total_amount: number; paid_amount: number;
@@ -154,10 +198,10 @@ function normalizeSlips(rawSlips: any[]): SlipRow[] {
             }
 
             const paid = parseFloat(s.paid_amount as any || 0);
-            const status: 'paid' | 'partial' | 'unpaid' | 'satteled' = 
-                (nonTuitionTotal <= 0 || paid >= nonTuitionTotal) 
-                    ? 'satteled' 
-                    : (paid > 0 ? 'partial' : 'unpaid');
+            const status: 'paid' | 'partial' | 'unpaid' | 'satteled' =
+                nonTuitionTotal <= 0
+                    ? 'satteled'
+                    : (paid >= nonTuitionTotal ? 'paid' : (paid > 0 ? 'partial' : 'unpaid'));
 
             return {
                 ...s,
@@ -176,6 +220,8 @@ export default function CollectFeePage() {
     const { hasPermission } = useAuth();
     const [selectedClass, setSelectedClass] = useState('');
     const [year, setYear] = useState(new Date().getFullYear().toString());
+    const [selectedMonth, setSelectedMonth] = useState<string>((new Date().getMonth() + 1).toString());
+    const [availableMonths, setAvailableMonths] = useState<{ value: string; label: string; months: number[] }[]>([]);
     const [academicYears, setAcademicYears] = useState<{ id: number; year_name: string; is_active: boolean }[]>([]);
     const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>('all');
     const [activeYear, setActiveYear] = useState<{ id: number; year_name: string; is_active: boolean } | null>(null);
@@ -210,6 +256,24 @@ export default function CollectFeePage() {
         error: string | null;
     } | null>(null);
 
+    // Extra Charge Modal (Same Month Cases A/B + Next Month Scheduling)
+    const [feeHeads, setFeeHeads] = useState<{ head_id: number; head_name: string; head_type?: string; default_amount?: number }[]>([]);
+    const [extraChargeModal, setExtraChargeModal] = useState<{
+        isOpen: boolean;
+        slip: SlipRow;
+        mode: 'same_month' | 'next_month';
+        headId: string;
+        customHeadName: string;
+        amount: string;
+        targetStudentId: string;
+        targetMonth: number;
+        targetYear: number;
+        note: string;
+        openCollectAfterSave: boolean;
+        saving: boolean;
+        error: string | null;
+    } | null>(null);
+
     const [headPayVals, setHeadPayVals] = useState<Record<string, string>>({});
     const [waivedItemIds, setWaivedItemIds] = useState<number[]>([]);
     const [payMethod, setPayMethod] = useState('cash');
@@ -225,12 +289,17 @@ export default function CollectFeePage() {
     useEffect(() => {
         const init = async () => {
             try {
-                const [acadRes, yearsRes, activeYearRes, settingsRes] = await Promise.allSettled([
+                const [acadRes, yearsRes, activeYearRes, settingsRes, headsRes] = await Promise.allSettled([
                     fetch(`${API}/academic`).then(r => r.json()),
                     fetch(`${API}/academic/years`).then(r => r.json()),
                     fetch(`${API}/academic/active-year`).then(r => r.json()),
-                    fetch(`${API}/settings`).then(r => r.json())
+                    fetch(`${API}/settings`).then(r => r.json()),
+                    fetch(`${API}/fee-heads/active`).then(r => r.json())
                 ]);
+
+                if (headsRes.status === 'fulfilled' && Array.isArray(headsRes.value)) {
+                    setFeeHeads(headsRes.value);
+                }
 
                 if (acadRes.status === 'fulfilled' && Array.isArray(acadRes.value)) {
                     setClasses(acadRes.value);
@@ -280,7 +349,10 @@ export default function CollectFeePage() {
                     });
                 }
 
-                // Check URL params for search queries
+                const currentMonthNum = (new Date().getMonth() + 1).toString();
+                let initialMonth = currentMonthNum;
+
+                // Check URL params for search queries or month
                 let querySearch = '';
                 if (typeof window !== 'undefined') {
                     const urlParams = new URLSearchParams(window.location.search);
@@ -288,13 +360,21 @@ export default function CollectFeePage() {
                     if (querySearch) {
                         setSearch(querySearch);
                     }
+                    const urlMonth = urlParams.get('month');
+                    if (urlMonth) {
+                        initialMonth = urlMonth;
+                    }
                 }
+                setSelectedMonth(initialMonth);
 
                 // Auto-load fee slips immediately so search works instantly on mount
                 if (!hasAutoLoaded.current) {
                     hasAutoLoaded.current = true;
                     setLoading(true);
                     const params = new URLSearchParams({ year: resolvedYear });
+                    if (initialMonth && initialMonth !== 'all') {
+                        params.append('month', initialMonth);
+                    }
                     const targetYearId = currentActiveYear?.id ? currentActiveYear.id.toString() : '';
                     if (targetYearId) {
                         params.append('academic_year_id', targetYearId);
@@ -317,15 +397,43 @@ export default function CollectFeePage() {
         init();
     }, []);
 
-    const loadSlips = async () => {
+    // Fetch available generated months for the selected year & academic year
+    useEffect(() => {
+        const targetYearId = (selectedAcademicYear && selectedAcademicYear !== 'all') ? selectedAcademicYear : (activeYear ? activeYear.id.toString() : '');
+        const yrParam = targetYearId ? `&academic_year_id=${targetYearId}` : '';
+        fetch(`${API}/fee-slips/available-months?year=${year}${yrParam}`)
+            .then(r => r.json())
+            .then(data => {
+                if (data && Array.isArray(data.months)) {
+                    setAvailableMonths(data.months);
+                }
+            })
+            .catch(() => { });
+    }, [year, selectedAcademicYear, activeYear]);
+
+    const getSelectedMonthLabel = () => {
+        if (!selectedMonth || selectedMonth === 'all') return 'All Months';
+        const found = availableMonths.find(m => m.value === selectedMonth);
+        if (found) {
+            const mNum = found.months && found.months.length > 0 ? found.months[0] : parseInt(found.value, 10);
+            const name = MONTHS[mNum - 1];
+            return found.label + (name && !found.label.toLowerCase().includes(name.toLowerCase()) ? ` (${name})` : '');
+        }
+        const idx = parseInt(selectedMonth, 10);
+        return MONTHS[idx - 1] || `Month ${selectedMonth}`;
+    };
+
+    const loadSlips = async (monthOverride?: string) => {
         if (!year) {
             notify.error('Please enter a Year.');
             return;
         }
         setLoading(true); setSlips([]); setStats(null); setLoaded(false);
         try {
+            const activeMonth = monthOverride !== undefined ? monthOverride : selectedMonth;
             const params = new URLSearchParams({ year });
             if (selectedClass) params.append('class_id', selectedClass);
+            if (activeMonth && activeMonth !== 'all') params.append('month', activeMonth);
             const targetYearId = (selectedAcademicYear && selectedAcademicYear !== 'all') ? selectedAcademicYear : (activeYear ? activeYear.id.toString() : '');
             if (targetYearId) {
                 params.append('academic_year_id', targetYearId);
@@ -347,6 +455,7 @@ export default function CollectFeePage() {
         try {
             const params = new URLSearchParams({ year });
             if (selectedClass) params.append('class_id', selectedClass);
+            if (selectedMonth && selectedMonth !== 'all') params.append('month', selectedMonth);
             const targetYearId = (selectedAcademicYear && selectedAcademicYear !== 'all') ? selectedAcademicYear : (activeYear ? activeYear.id.toString() : '');
             if (targetYearId) {
                 params.append('academic_year_id', targetYearId);
@@ -358,6 +467,20 @@ export default function CollectFeePage() {
                 setStats(data.stats || null);
             }
         } catch { }
+    };
+
+    // Strict due-date late payment fine check so custom fines (e.g. Lab Breakage Fine) are not locked as late fines
+    const isLateFineHead = (headName?: string | null, fineAfterDay?: any) => {
+        if (fineAfterDay && parseInt(fineAfterDay, 10) > 0) return true;
+        const hn = (headName || '').trim().toLowerCase();
+        return (
+            hn === 'fine' ||
+            hn === 'late' ||
+            hn.includes('late fee') ||
+            hn.includes('late fine') ||
+            hn.includes('late payment') ||
+            hn.includes('after due')
+        );
     };
 
     // Helper to calculate initial head pay values
@@ -383,7 +506,7 @@ export default function CollectFeePage() {
                 }
 
                 const rem = Math.max(0, parseFloat(item.amount as any || 0) - parseFloat(item.paid_amount as any || 0));
-                const isLateFine = (item.head_name || '').toLowerCase().includes('late') || (item.head_name || '').toLowerCase().includes('fine');
+                const isLateFine = isLateFineHead(item.head_name, item.fine_after_day);
                 
                 if (isLateFine && targetSlip.due_date) {
                     let cutoff = new Date(targetSlip.due_date);
@@ -519,6 +642,172 @@ export default function CollectFeePage() {
         }
     };
 
+    // Open Extra Charge Modal (Same Month Cases A/B + Next Month Scheduling)
+    const openExtraChargeModal = async (slip: SlipRow, defaultMode: 'same_month' | 'next_month' = 'same_month') => {
+        let hydratedSlip = slip;
+        if (slip.is_family_slip && (!slip.family_members || slip.family_members.length === 0)) {
+            try {
+                const r = await fetch(`${API}/fee-slips/${slip.slip_id}`);
+                const d = await r.json();
+                if (d.slip) hydratedSlip = d.slip;
+            } catch { }
+        }
+        const selectableHeads = feeHeads.filter(h => {
+            const ht = (h.head_type || '').toLowerCase();
+            const hn = (h.head_name || '').trim().toLowerCase();
+            return ht !== 'prev_balance' && hn !== 'tuition fee' && hn !== 'family monthly fee' && hn !== 'monthly fee';
+        });
+        const firstHead = selectableHeads[0];
+        const nextM = hydratedSlip.month === 12 ? 1 : (hydratedSlip.month + 1);
+        const nextY = hydratedSlip.month === 12 ? (hydratedSlip.year + 1) : hydratedSlip.year;
+
+        setExtraChargeModal({
+            isOpen: true,
+            slip: hydratedSlip,
+            mode: defaultMode,
+            headId: firstHead ? firstHead.head_id.toString() : 'custom',
+            customHeadName: '',
+            amount: firstHead && Number(firstHead.default_amount) > 0 ? String(firstHead.default_amount) : '',
+            targetStudentId: '',
+            targetMonth: nextM,
+            targetYear: nextY,
+            note: '',
+            openCollectAfterSave: defaultMode === 'same_month' && !payModal,
+            saving: false,
+            error: null
+        });
+    };
+
+    const handleSaveExtraCharge = async () => {
+        if (!extraChargeModal) return;
+        const { slip, mode, headId, customHeadName, amount, targetStudentId, targetMonth, targetYear, note, openCollectAfterSave } = extraChargeModal;
+        const parsedAmt = parseFloat(amount);
+        if (isNaN(parsedAmt) || parsedAmt <= 0) {
+            setExtraChargeModal(prev => prev ? { ...prev, error: 'Please enter a valid positive amount.' } : null);
+            return;
+        }
+
+        const isCustom = headId === 'custom';
+        const chosenHead = !isCustom ? feeHeads.find(h => h.head_id.toString() === headId) : null;
+        const finalHeadName = isCustom ? customHeadName.trim() : (chosenHead?.head_name || '').trim();
+        if (!finalHeadName) {
+            setExtraChargeModal(prev => prev ? { ...prev, error: 'Please select or enter a fee head name.' } : null);
+            return;
+        }
+
+        setExtraChargeModal(prev => prev ? { ...prev, saving: true, error: null } : null);
+        try {
+            const res = await fetch(`${API}/fee-slips/${slip.slip_id}/extra-charge`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    mode,
+                    head_id: isCustom ? null : parseInt(headId, 10),
+                    head_name: finalHeadName,
+                    amount: parsedAmt,
+                    target_student_id: targetStudentId ? parseInt(targetStudentId, 10) : null,
+                    target_month: mode === 'next_month' ? targetMonth : null,
+                    target_year: mode === 'next_month' ? targetYear : null,
+                    note: note.trim() || null
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.error || 'Failed to add extra charge');
+            }
+
+            notify.success(
+                mode === 'next_month'
+                    ? `${finalHeadName} (PKR ${parsedAmt.toLocaleString('en-PK')}) scheduled for ${MONTHS[(targetMonth - 1) % 12]} ${targetYear}.`
+                    : `${finalHeadName} (PKR ${parsedAmt.toLocaleString('en-PK')}) added to current voucher.`
+            );
+
+            // Re-fetch slip details cleanly to sync line_items & pending_adjustments
+            let refreshedSlip: SlipRow = {
+                ...slip,
+                total_amount: data.new_total !== undefined ? data.new_total : slip.total_amount,
+                status: data.new_status || slip.status,
+                line_items: data.line_items || slip.line_items
+            };
+            try {
+                const detailRes = await fetch(`${API}/fee-slips/${slip.slip_id}`);
+                const detailData = await detailRes.json();
+                if (detailData.slip) {
+                    refreshedSlip = detailData.slip;
+                    if (payModal && activeSlip?.slip_id === slip.slip_id) {
+                        setSlipPayments(detailData.payments || []);
+                    }
+                }
+            } catch { }
+
+            if (payModal && activeSlip?.slip_id === slip.slip_id) {
+                setActiveSlip(refreshedSlip);
+                setHeadPayVals(calculateInitialHeads(refreshedSlip, payDate || getTodayDateStr()));
+            }
+            if (slipPickerGroup) {
+                setSlipPickerGroup({
+                    ...slipPickerGroup,
+                    slips: slipPickerGroup.slips.map(s => s.slip_id === slip.slip_id ? refreshedSlip : s)
+                });
+            }
+
+            setExtraChargeModal(null);
+            silentReload();
+
+            if (mode === 'same_month' && openCollectAfterSave && !payModal) {
+                openPayModal(refreshedSlip);
+            }
+        } catch (err: any) {
+            setExtraChargeModal(prev => prev ? { ...prev, saving: false, error: err.message || 'Error adding extra charge' } : null);
+        }
+    };
+
+    const handleRemoveLineItem = async (slipId: number, itemId: number, headName: string) => {
+        if (!window.confirm(`Remove unpaid "${headName}" from this voucher?`)) return;
+        try {
+            const res = await fetch(`${API}/fee-slips/${slipId}/line-items/${itemId}`, { method: 'DELETE' });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to remove line item');
+            notify.success(`Removed "${headName}" from voucher.`);
+
+            const detailRes = await fetch(`${API}/fee-slips/${slipId}`);
+            const detailData = await detailRes.json();
+            if (detailData.slip) {
+                if (activeSlip && activeSlip.slip_id === slipId) {
+                    setActiveSlip(detailData.slip);
+                    setHeadPayVals(calculateInitialHeads(detailData.slip, payDate || getTodayDateStr()));
+                }
+                if (slipPickerGroup) {
+                    setSlipPickerGroup({
+                        ...slipPickerGroup,
+                        slips: slipPickerGroup.slips.map(s => s.slip_id === slipId ? detailData.slip : s)
+                    });
+                }
+            }
+            silentReload();
+        } catch (err: any) {
+            notify.error(err.message || 'Could not remove item');
+        }
+    };
+
+    const handleCancelPendingAdjustment = async (adjustmentId: number, headName: string) => {
+        if (!window.confirm(`Cancel scheduled next-month charge "${headName}"?`)) return;
+        try {
+            const res = await fetch(`${API}/fee-slips/pending-adjustments/${adjustmentId}`, { method: 'DELETE' });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to cancel scheduled charge');
+            notify.success(`Cancelled scheduled charge "${headName}".`);
+            if (activeSlip) {
+                setActiveSlip({
+                    ...activeSlip,
+                    pending_adjustments: (activeSlip.pending_adjustments || []).filter(a => a.adjustment_id !== adjustmentId)
+                });
+            }
+        } catch (err: any) {
+            notify.error(err.message || 'Could not cancel scheduled charge');
+        }
+    };
+
     const openPayModal = async (slip: SlipRow) => {
         setActiveSlip(slip);
         setWaivedItemIds([]);
@@ -546,6 +835,40 @@ export default function CollectFeePage() {
         finally { setLoadingHistory(false); }
     };
 
+    const sortPaymentsAsc = (list: Payment[]) => {
+        return [...list].sort((a, b) => {
+            const ta = new Date(a.payment_date || 0).getTime();
+            const tb = new Date(b.payment_date || 0).getTime();
+            if (ta !== tb) return ta - tb;
+            return (a.payment_id || 0) - (b.payment_id || 0);
+        });
+    };
+
+    const getPriorPaymentsBeforePayment = (targetPayment: Payment, paymentsList: Payment[]): Payment[] => {
+        if (!paymentsList || paymentsList.length === 0) return [];
+        const idx = paymentsList.findIndex(x => x.payment_id === targetPayment.payment_id);
+        if (idx < 0) return [];
+        const targetTime = new Date(targetPayment.payment_date || 0).getTime();
+        const priorPayments = paymentsList.filter((x, i) => {
+            if (x.payment_id === targetPayment.payment_id) return false;
+            const xTime = new Date(x.payment_date || 0).getTime();
+            if (xTime !== targetTime) return xTime < targetTime;
+            return i > idx;
+        });
+        return sortPaymentsAsc(priorPayments);
+    };
+
+    const getPrevPaidBeforePayment = (targetSlip: SlipRow, targetPayment: Payment, paymentsList: Payment[]) => {
+        if (paymentsList && paymentsList.length > 0) {
+            const idx = paymentsList.findIndex(x => x.payment_id === targetPayment.payment_id);
+            if (idx >= 0) {
+                return getPriorPaymentsBeforePayment(targetPayment, paymentsList)
+                    .reduce((sum, x) => sum + (parseFloat(x.amount_paid as any) || 0), 0);
+            }
+        }
+        return Math.max(0, parseFloat(targetSlip.paid_amount as any || 0) - parseFloat(targetPayment.amount_paid as any || 0));
+    };
+
     // Helper to print latest receiving invoice / receipt
     const printLatestReceipt = (customSlip?: SlipRow, customPayment?: Payment) => {
         const targetSlip = customSlip || activeSlip;
@@ -553,8 +876,9 @@ export default function CollectFeePage() {
 
         if (customPayment) {
             const p = customPayment;
-            const prevPaid = Math.max(0, parseFloat(targetSlip.paid_amount as any || 0) - parseFloat(p.amount_paid as any || 0));
-            openReceiptWindow(targetSlip, parseFloat(p.amount_paid as any || 0), p.payment_date, prevPaid);
+            const priorList = getPriorPaymentsBeforePayment(p, slipPayments);
+            const prevPaid = getPrevPaidBeforePayment(targetSlip, p, slipPayments);
+            openReceiptWindow(targetSlip, parseFloat(p.amount_paid as any || 0), p.payment_date, prevPaid, priorList);
             if (!p.is_printed) {
                 fetch(`${API}/fee-slips/payments/${p.payment_id}/print`, { method: 'PUT' })
                     .then(() => {
@@ -565,9 +889,11 @@ export default function CollectFeePage() {
         }
 
         if (slipPayments && slipPayments.length > 0) {
-            const lastP = slipPayments[0];
-            const prevPaid = Math.max(0, parseFloat(targetSlip.paid_amount as any || 0) - parseFloat(lastP.amount_paid as any || 0));
-            openReceiptWindow(targetSlip, parseFloat(lastP.amount_paid as any || 0), lastP.payment_date, prevPaid);
+            const sortedAsc = sortPaymentsAsc(slipPayments);
+            const lastP = sortedAsc[sortedAsc.length - 1];
+            const priorList = sortedAsc.slice(0, -1);
+            const prevPaid = priorList.reduce((sum, x) => sum + (parseFloat(x.amount_paid as any) || 0), 0);
+            openReceiptWindow(targetSlip, parseFloat(lastP.amount_paid as any || 0), lastP.payment_date, prevPaid, priorList);
             if (!lastP.is_printed) {
                 fetch(`${API}/fee-slips/payments/${lastP.payment_id}/print`, { method: 'PUT' })
                     .then(() => {
@@ -577,7 +903,7 @@ export default function CollectFeePage() {
         } else {
             const totalPaid = parseFloat(targetSlip.paid_amount as any || 0);
             const pDate = payDate || getTodayDateStr();
-            openReceiptWindow(targetSlip, totalPaid, pDate, 0);
+            openReceiptWindow(targetSlip, totalPaid, pDate, 0, []);
         }
     };
 
@@ -694,7 +1020,8 @@ export default function CollectFeePage() {
         slip: SlipRow,
         receivingAmt: number,
         submissionDate: string,
-        prevPaid: number
+        prevPaid: number,
+        priorPayments: Payment[] = []
     ) => {
         const escStr = (text: unknown): string => {
             return String(text ?? '')
@@ -705,21 +1032,41 @@ export default function CollectFeePage() {
                 .replace(/'/g, '&#39;');
         };
 
+        const toOrdinal = (n: number) => {
+            const mod100 = n % 100;
+            if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+            switch (n % 10) {
+                case 1: return `${n}st`;
+                case 2: return `${n}nd`;
+                case 3: return `${n}rd`;
+                default: return `${n}th`;
+            }
+        };
+
         const totalPayable = parseFloat(slip.total_amount as any) || 0;
         const totalReceivedBefore = prevPaid || 0;
         const totalReceivedNow = totalReceivedBefore + receivingAmt;
         const remainingBalance = Math.max(0, totalPayable - totalReceivedNow);
 
-        const fmtMoney = (n: number) => `${Number(n || 0).toLocaleString('en-PK')}/-`;
-        const fmtD = (d: string | null) => {
+        const fmtMoney = (n: number) => {
+            const num = Number(n) || 0;
+            return num.toLocaleString('en-PK') + '/-';
+        };
+
+        const fmtD = (d: string | Date | null) => {
             if (!d) return '\u2014';
             try {
+                if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) {
+                    const parts = d.trim().split('-');
+                    return `${parts[2]}-${parts[1]}-${parts[0]}`;
+                }
                 const dt = new Date(d);
                 return ("0" + dt.getDate()).slice(-2) + "-" + ("0" + (dt.getMonth() + 1)).slice(-2) + "-" + dt.getFullYear();
             } catch {
                 return String(d);
             }
         };
+
         const zeroPad = (n: number) => String(n).padStart(5, '0');
 
         // Students list: exactly 1 row per student, no blank filler rows
@@ -733,30 +1080,36 @@ export default function CollectFeePage() {
                 section_name: slip.section_name
             }];
 
-        const studentRows = members.map(m =>
-            `<tr>
-                <td>${escStr(m.first_name || '')} ${escStr(m.last_name || '')}</td>
-                <td>${escStr(m.father_name || slip.father_name || '')}</td>
-                <td>${escStr(m.class_name || '')}${m.section_name ? ` (${escStr(m.section_name)})` : ''}</td>
-            </tr>`
-        ).join('');
+        const studentRows = members.map(m => {
+            const stuName = `${m.first_name || ''} ${m.last_name || ''}`.trim() || '—';
+            const fName = (m.father_name || slip.father_name || '').trim();
+            const cls = `${m.class_name || ''}${m.section_name ? ` (${m.section_name})` : ''}`.trim();
+            return `<tr>
+                <td>${escStr(stuName)}</td>
+                <td>${escStr(fName)}</td>
+                <td>${escStr(cls)}</td>
+            </tr>`;
+        }).join('');
 
         // Fee Details: 1 row per fee head with Sr.#
         const lineItems = slip.line_items || [];
-        let srNo = 0;
         let feeRows = '';
+        let srNo = 0;
 
-        lineItems.forEach(li => {
-            srNo++;
-            const desc = li.head_name.replace('Family Monthly Fee', 'Monthly Fee') + (li.note ? ` (${li.note})` : '');
-            feeRows += `<tr>
-                <td>${srNo}</td>
-                <td>${escStr(desc)}</td>
-                <td>${fmtMoney(parseFloat(li.amount as any) || 0)}</td>
-            </tr>`;
-        });
-
-        if (lineItems.length === 0) {
+        if (lineItems.length > 0) {
+            lineItems.forEach(li => {
+                srNo++;
+                let desc = li.head_name.replace('Family Monthly Fee', 'Monthly Fee') + (li.note ? ` (${li.note})` : '');
+                if (li.class_collected_amount && li.class_collected_amount > 0) {
+                    desc += ` [Class Coll: PKR ${li.class_collected_amount.toLocaleString('en-PK')}]`;
+                }
+                feeRows += `<tr>
+                    <td>${srNo}</td>
+                    <td>${escStr(desc)}</td>
+                    <td>${fmtMoney(parseFloat(li.amount as any) || 0)}</td>
+                </tr>`;
+            });
+        } else {
             srNo++;
             feeRows += `<tr>
                 <td>${srNo}</td>
@@ -765,7 +1118,7 @@ export default function CollectFeePage() {
             </tr>`;
         }
 
-        // Subtotal row
+        // Subtotal row (Total Payable)
         srNo++;
         feeRows += `<tr class="subtotal-row">
             <td>${srNo}</td>
@@ -773,13 +1126,59 @@ export default function CollectFeePage() {
             <td>${fmtMoney(totalPayable)}</td>
         </tr>`;
 
-        // Receiving Amount & Remaining Balance
+        // Prior Payable Installment(s) + Current Receiving Amount & Remaining Balance
         const surplusAdvance = Math.max(0, totalReceivedNow - totalPayable);
-        feeRows += `
+        const orderedPrior = priorPayments && priorPayments.length > 0 ? priorPayments : [];
+        const hasPriorPayments = orderedPrior.length > 0 || totalReceivedBefore > 0;
+
+        if (orderedPrior.length === 1) {
+            const p1 = orderedPrior[0];
+            const p1Amt = parseFloat(p1.amount_paid as any) || 0;
+            const p1Date = p1.payment_date ? ` (${fmtD(p1.payment_date)})` : '';
+            feeRows += `
             <tr class="divider-row">
+                <td colspan="2">First Payable Amount${escStr(p1Date)}</td>
+                <td>- ${fmtMoney(p1Amt)}</td>
+            </tr>`;
+            feeRows += `
+            <tr class="payment-row">
+                <td colspan="2">2nd Payable Amount Received</td>
+                <td>${fmtMoney(receivingAmt)}</td>
+            </tr>`;
+        } else if (orderedPrior.length >= 2) {
+            orderedPrior.forEach((p, idx) => {
+                const pAmt = parseFloat(p.amount_paid as any) || 0;
+                const pDate = p.payment_date ? ` (${fmtD(p.payment_date)})` : '';
+                feeRows += `
+            <tr class="${idx === 0 ? 'divider-row' : 'payment-row'}">
+                <td colspan="2">${toOrdinal(idx + 1)} Payable Amount${escStr(pDate)}</td>
+                <td>- ${fmtMoney(pAmt)}</td>
+            </tr>`;
+            });
+            feeRows += `
+            <tr class="payment-row">
+                <td colspan="2">${toOrdinal(orderedPrior.length + 1)} Payable Amount Received</td>
+                <td>${fmtMoney(receivingAmt)}</td>
+            </tr>`;
+        } else if (totalReceivedBefore > 0) {
+            feeRows += `
+            <tr class="divider-row">
+                <td colspan="2">First Payable Amount</td>
+                <td>- ${fmtMoney(totalReceivedBefore)}</td>
+            </tr>`;
+            feeRows += `
+            <tr class="payment-row">
+                <td colspan="2">2nd Payable Amount Received</td>
+                <td>${fmtMoney(receivingAmt)}</td>
+            </tr>`;
+        } else {
+            feeRows += `
+            <tr class="${hasPriorPayments ? 'payment-row' : 'divider-row'}">
                 <td colspan="2">Receiving Amount</td>
                 <td>${fmtMoney(receivingAmt)}</td>
-            </tr>
+            </tr>`;
+        }
+        feeRows += `
             <tr class="bold-row">
                 <td colspan="2">Remaining Balance</td>
                 <td>${fmtMoney(remainingBalance)}</td>
@@ -792,14 +1191,33 @@ export default function CollectFeePage() {
             </tr>`;
         }
 
-        const phones = [school.phone_number, school.school_phone2, school.school_phone3].filter(Boolean).join(' ; ') || '0300-7730141 ; 0308-7696430 ; 067-3366383';
-        const API_URL = (process.env.NEXT_PUBLIC_API_URL || "https://demo-private-school.onrender.com").replace(/\/+$/, '');
-        const logoUrl = school.school_logo_url || `${API_URL}/icon.png`;
-        const schoolNameFormatted = (school.school_name || 'Falcon School System\nVehari').split('\n').join('<br>');
+        // School details & contacts
+        const phoneParts: string[] = [];
+        if (school.phone_number) {
+            phoneParts.push(...school.phone_number.split(/[\/,;]+/).map(p => p.trim()).filter(Boolean));
+        }
+        if (school.school_phone2) {
+            phoneParts.push(...school.school_phone2.split(/[\/,;]+/).map(p => p.trim()).filter(Boolean));
+        }
+        if (school.school_phone3) {
+            phoneParts.push(...school.school_phone3.split(/[\/,;]+/).map(p => p.trim()).filter(Boolean));
+        }
+        const phones = phoneParts.length > 0
+            ? phoneParts.join(' ; ')
+            : '0300-7730141 ; 0308-7696430 ; 067-3366383';
+
+        const logoUrl = school.school_logo_url || '';
+        const rawSchoolName = (school.school_name || 'Shaheen English Model School\nVehari').trim();
+        let schoolNameFormatted = escStr(rawSchoolName);
+        if (schoolNameFormatted.includes('\n')) {
+            schoolNameFormatted = schoolNameFormatted.split('\n').join('<br>');
+        } else if (/Vehari$/i.test(schoolNameFormatted)) {
+            schoolNameFormatted = schoolNameFormatted.replace(/\s+(Vehari)$/i, '<br>$1');
+        }
         const schoolAddress = school.school_address || '83/M Madina Colony Vehari';
 
         const logoImgHtml = logoUrl
-            ? `<img src="${escStr(logoUrl)}" alt="Logo" style="width:100%;height:100%;object-fit:contain;border-radius:1.5mm;display:block;" />`
+            ? `<img src="${escStr(logoUrl)}" alt="Logo" style="width:100%;height:100%;object-fit:contain;border-radius:2mm;display:block;" />`
             : '';
 
         const html = `<!DOCTYPE html>
@@ -808,42 +1226,37 @@ export default function CollectFeePage() {
 <meta charset="UTF-8">
 <title>Fee Receipt</title>
 <style>
-  @page { margin: 0; size: auto; }
-  html, body {
-    margin: 0; padding: 0; width: 72mm; box-sizing: border-box;
-    font-family: 'Times New Roman', Times, serif; color: #000; background: #fff;
-  }
+  @page { size: 72mm auto; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; max-width: 72mm; font-family: 'Times New Roman', Times, serif; color: #000; }
   .voucher {
     width: 100%; padding: 3mm; display: flex; flex-direction: column; box-sizing: border-box;
-    border: 2px solid #000; border-radius: 4mm; position: relative; background: #fff;
+    border: 2px solid #000; border-radius: 4mm; position: relative;
   }
   .voucher::before {
     content: ""; position: absolute; inset: 2px; border: 1px solid #000; border-radius: 3.3mm; pointer-events: none;
   }
 
   .header { display: flex; align-items: center; gap: 2mm; margin-bottom: 2mm; }
-  .logo-box {
-    width: 16mm; height: 16mm; border: none; background: transparent;
-    flex-shrink: 0; display: flex; align-items: center; justify-content: center; overflow: hidden;
-  }
-  .school-name { font-size: 11pt; font-weight: bold; line-height: 1.25; text-transform: uppercase; color: #000; }
+  .logo-box { width: 16mm; height: 16mm; border: 1.2px solid #000; border-radius: 2mm; flex-shrink: 0; background-size: cover; background-position: center; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .school-name { font-size: 11pt; font-weight: bold; line-height: 1.25; text-transform: uppercase; }
 
-  .address-block { text-align: center; font-size: 8pt; margin-bottom: 1mm; line-height: 1.3; color: #000; }
+  .address-block { text-align: center; font-size: 8pt; margin-bottom: 1mm; line-height: 1.3; }
   .address-block p { margin: 0; }
   hr { border: 0; border-top: 1px dashed #000; margin: 1.5mm 0; }
-  .voucher-title { text-align: center; font-size: 10.5pt; font-weight: bold; text-transform: uppercase; margin: 1mm 0; color: #000; }
+  .voucher-title { text-align: center; font-size: 10.5pt; font-weight: bold; text-transform: uppercase; margin: 1mm 0; }
 
-  .info { font-size: 8pt; margin-bottom: 2mm; line-height: 1.4; color: #000; }
+  .info { font-size: 8pt; margin-bottom: 2mm; line-height: 1.4; }
   .info-row { display: flex; align-items: baseline; gap: 2mm; white-space: nowrap; margin-bottom: 0.5mm; }
   .info-row .voucher-no { flex-shrink: 0; }
   .info-row .family-id { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; }
   .info-row2 { margin-bottom: 0.5mm; }
 
-  .section-label { font-size: 9.5pt; font-weight: bold; margin: 3mm 0 1mm; color: #000; }
+  .section-label { font-size: 9.5pt; font-weight: bold; margin: 3mm 0 1mm; }
 
-  table { width: 100%; border-collapse: collapse; font-size: 8pt; margin-bottom: 3mm; table-layout: fixed; word-wrap: break-word; color: #000; }
+  table { width: 100%; border-collapse: collapse; font-size: 8pt; margin-bottom: 3mm; table-layout: fixed; word-wrap: break-word; }
   th, td { border: 1px solid #000; padding: 1.2mm 0.8mm; text-align: center; }
-  th { font-weight: bold; background: #e9e9e9; }
+  th { font-weight: bold; }
 
   .students th:nth-child(1), .students td:nth-child(1) { text-align: left; }
   .students th:nth-child(2), .students td:nth-child(2) { text-align: left; }
@@ -851,29 +1264,67 @@ export default function CollectFeePage() {
   .details th:nth-child(1), .details td:nth-child(1) { width: 12%; }
   .details th:nth-child(2), .details td:nth-child(2) { text-align: left; }
   .details th:nth-child(3), .details td:nth-child(3) { text-align: right; }
-  .details tr.subtotal-row td { font-weight: bold; background: #e9e9e9; }
+  .details tr.subtotal-row td { font-weight: bold; }
   .details tr.divider-row td { font-weight: bold; border-top: 2px solid #000; }
   .details tr.bold-row td { font-weight: bold; }
   .details tr.divider-row td:first-child,
+  .details tr.payment-row td:first-child,
   .details tr.bold-row td:first-child { text-align: left; }
 
-  .thank-you { text-align: center; font-size: 9.5pt; font-weight: bold; margin-top: 3mm; margin-bottom: 2mm; color: #000; }
+  .thank-you { text-align: center; font-size: 9.5pt; font-weight: bold; margin-top: 3mm; margin-bottom: 2mm; }
   .spacer { flex-grow: 1; }
 
-  .print-btn {
-    display: block; width: 100%; margin-top: 4mm; padding: 8px; font-size: 10pt; font-weight: bold;
-    background: #215E61; color: #fff; border: none; border-radius: 4px; cursor: pointer; text-align: center;
+  .dev-branding {
+    margin-top: 2.5mm;
+    padding-top: 1.8mm;
+    border-top: 0.8px dashed #000;
+    text-align: center;
+    font-size: 6.2pt;
+    line-height: 1.35;
+    letter-spacing: 0.1px;
   }
+  .dev-branding .dev-title {
+    margin: 0 0 0.5mm 0;
+    font-weight: normal;
+  }
+  .dev-branding .dev-title strong {
+    font-weight: bold;
+    letter-spacing: 0.3px;
+  }
+  .dev-branding .dev-contact {
+    margin: 0;
+    font-size: 5.8pt;
+    letter-spacing: 0.1px;
+  }
+
+  .no-print { margin-top: 4mm; text-align: center; padding-bottom: 6mm; }
+  .print-btn {
+    display: inline-block;
+    padding: 7px 18px;
+    font-size: 9pt;
+    font-weight: bold;
+    font-family: Arial, sans-serif;
+    background: #000;
+    color: #fff;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .print-btn:hover { background: #333; }
+
   @media print {
-    .print-btn { display: none !important; }
-    body { width: 72mm !important; }
+    @page { size: 72mm auto; margin: 0; }
+    html, body { width: 72mm !important; margin: 0 !important; padding: 0 !important; }
+    .no-print { display: none !important; }
   }
 </style>
 </head>
 <body>
   <div class="voucher">
     <div class="header">
-      <div class="logo-box">${logoImgHtml}</div>
+      <div class="logo-box" style="${logoUrl ? 'border: none;' : ''}">
+        ${logoImgHtml}
+      </div>
       <div class="school-name">${schoolNameFormatted}</div>
     </div>
     <div class="address-block">
@@ -903,8 +1354,17 @@ export default function CollectFeePage() {
 
     <div class="thank-you">Thank You</div>
     <div class="spacer"></div>
+
+    <div class="dev-branding">
+      <p class="dev-title">Software Designed &amp; Developed by <strong>FALCON SWIFT PVT. LTD.</strong></p>
+      <p class="dev-contact">Website: www.falconswift.online &bull; Contact: 03208624173, 03263392082</p>
+    </div>
   </div>
-  <button class="print-btn" onclick="window.print()">🖨️ Print Receipt</button>
+
+  <div class="no-print">
+    <button class="print-btn" onclick="window.print()">🖨️ Print Receipt</button>
+  </div>
+
   <script>
     window.onload = function() {
       var img = document.querySelector('.logo-box img');
@@ -912,7 +1372,7 @@ export default function CollectFeePage() {
         img.onload = function() { window.print(); };
         img.onerror = function() { window.print(); };
       } else {
-        window.print();
+        setTimeout(function() { window.print(); }, 120);
       }
     };
   </script>
@@ -944,6 +1404,13 @@ export default function CollectFeePage() {
             setActiveSlip(prev => prev ? { ...prev, paid_amount: d.slip.paid_amount, status: d.slip.status } : null);
             // Re-fetch all slips silently OPB reversal may have updated older slips in DB
             silentReload();
+
+            // Broadcast fee payment change so Dashboard Cards, Recent Fee Payments, and Reports update instantly
+            if (typeof window !== 'undefined') {
+                const ts = Date.now().toString();
+                localStorage.setItem('fee_payment_last_updated', ts);
+                window.dispatchEvent(new CustomEvent('fee-payment-updated', { detail: { action: 'reverse', paymentId } }));
+            }
         } catch (e: any) { alert('Error: ' + e.message); }
         finally { setDeletingPaymentId(null); }
     };
@@ -959,6 +1426,8 @@ export default function CollectFeePage() {
         
         // Snapshot before state changes (needed for receipt after async updates)
         const prevPaidSnap = parseFloat(activeSlip!.paid_amount as any);
+        const prevPaymentIdsSnap = new Set(slipPayments.map(p => p.payment_id));
+        const priorPaymentsSnap = sortPaymentsAsc(slipPayments);
         const slipSnap = { ...activeSlip! };
         const payDateSnap = payDate;
         setPaying(true);
@@ -986,7 +1455,9 @@ export default function CollectFeePage() {
             }
             // Refresh history
             const rh = await fetch(`${API}/fee-slips/${activeSlip!.slip_id}`);
-            const dh = await rh.json(); setSlipPayments(dh.payments || []);
+            const dh = await rh.json();
+            const refreshedPayments: Payment[] = dh.payments || [];
+            setSlipPayments(refreshedPayments);
             // Update slip in list
             setSlips(prev => prev.map(s => s.slip_id === activeSlip!.slip_id ? { ...s, total_amount: d.slip.total_amount, paid_amount: d.slip.paid_amount, status: d.slip.status } : s));
             setStats(prev => prev ? {
@@ -1002,9 +1473,26 @@ export default function CollectFeePage() {
             setHeadPayVals({});
             setWaivedItemIds([]);
             // Open receipt in new window after successful payment
-            if (shouldPrint && receivingSnap > 0) openReceiptWindow(slipSnap, receivingSnap, payDateSnap, prevPaidSnap);
+            if (shouldPrint && receivingSnap > 0) {
+                let priorForReceipt = priorPaymentsSnap;
+                if (prevPaymentIdsSnap.size > 0 && refreshedPayments.length > 0) {
+                    const matchedPrior = refreshedPayments.filter(p => prevPaymentIdsSnap.has(p.payment_id));
+                    if (matchedPrior.length > 0) priorForReceipt = sortPaymentsAsc(matchedPrior);
+                } else if (refreshedPayments.length > 1) {
+                    const newestPayment = refreshedPayments.reduce((best, cur) => cur.payment_id > best.payment_id ? cur : best, refreshedPayments[0]);
+                    priorForReceipt = sortPaymentsAsc(refreshedPayments.filter(p => p.payment_id !== newestPayment.payment_id));
+                }
+                openReceiptWindow(slipSnap, receivingSnap, payDateSnap, prevPaidSnap, priorForReceipt);
+            }
             // Re-fetch all slips silently waterfall may have updated older slips in DB
             silentReload();
+
+            // Broadcast fee payment change so Dashboard Cards, Recent Fee Payments, and Reports update instantly
+            if (typeof window !== 'undefined') {
+                const ts = Date.now().toString();
+                localStorage.setItem('fee_payment_last_updated', ts);
+                window.dispatchEvent(new CustomEvent('fee-payment-updated', { detail: { action: 'pay' } }));
+            }
         } catch (e: any) { notify.error(e.message); }
         finally { setPaying(false); }
     };
@@ -1132,9 +1620,10 @@ export default function CollectFeePage() {
 
             const isSettledStatus = ['satteled', 'settled'].includes((g.latest_slip?.status || '').toLowerCase()) ||
                 ['satteled', 'settled'].includes((g.latest_unpaid?.status || '').toLowerCase());
+            const isTrustedSettled = isTrustedGroup && g.balance <= 0 && parseFloat(g.latest_slip?.total_amount as any || 0) <= 0;
 
             // Primary status categorization
-            if (isTrustedGroup || isSettledStatus) {
+            if (isTrustedSettled || isSettledStatus) {
                 g.status = 'satteled';
             } else if (hasAdvance && g.balance <= 0) {
                 g.status = 'advanced';
@@ -1152,10 +1641,10 @@ export default function CollectFeePage() {
     // Stats breakdown calculated from all loaded accounts
     const statsBreakdown = useMemo(() => {
         const total = allGroups.length;
-        const settled = allGroups.filter(g => ['satteled', 'settled'].includes((g.status || '').toLowerCase()) || g.is_trusted).length;
-        const paid = allGroups.filter(g => g.status === 'paid' && !g.is_trusted && !['satteled', 'settled'].includes((g.status || '').toLowerCase())).length;
-        const partial = allGroups.filter(g => g.status === 'partial' && !g.is_trusted && !['satteled', 'settled'].includes((g.status || '').toLowerCase())).length;
-        const unpaid = allGroups.filter(g => g.status === 'unpaid' && !g.is_trusted && !['satteled', 'settled'].includes((g.status || '').toLowerCase())).length;
+        const settled = allGroups.filter(g => ['satteled', 'settled'].includes((g.status || '').toLowerCase())).length;
+        const paid = allGroups.filter(g => g.status === 'paid').length;
+        const partial = allGroups.filter(g => g.status === 'partial').length;
+        const unpaid = allGroups.filter(g => g.status === 'unpaid').length;
         const advanced = allGroups.filter(g => g.status === 'advanced' || g.advance_balance > 0).length;
         return { total, settled, paid, partial, unpaid, advanced };
     }, [allGroups]);
@@ -1457,7 +1946,7 @@ export default function CollectFeePage() {
                         </div>
                     </div>
 
-                    {/* Row 2: Class (optional), Year, Status, Load button */}
+                    {/* Row 2: Class (optional), Month, Year, Status, Load button */}
                     <div className="row g-3 align-items-end">
                         <div className="col-md-3">
                             <label className="form-label fw-bold small text-muted">
@@ -1471,6 +1960,42 @@ export default function CollectFeePage() {
                         </div>
                         <div className="col-md-3">
                             <label className="form-label fw-bold small text-muted">
+                                <i className="bi bi-calendar-month me-1"></i>Month <span className="text-danger">*</span>
+                            </label>
+                            <select 
+                                className="form-select fw-semibold" 
+                                value={selectedMonth} 
+                                onChange={e => {
+                                    const newM = e.target.value;
+                                    setSelectedMonth(newM);
+                                    loadSlips(newM);
+                                }}
+                            >
+                                {availableMonths.length > 0 ? (
+                                    <>
+                                        {availableMonths.map(m => {
+                                            const mNum = m.months && m.months.length > 0 ? m.months[0] : parseInt(m.value, 10);
+                                            const fullMonthName = MONTHS[mNum - 1] || m.label;
+                                            return (
+                                                <option key={m.value} value={m.value}>
+                                                    {fullMonthName} {m.label !== fullMonthName ? `(${m.label})` : ''}
+                                                </option>
+                                            );
+                                        })}
+                                        <option value="all">All Months (Overall)</option>
+                                    </>
+                                ) : (
+                                    <>
+                                        {MONTHS.map((name, idx) => (
+                                            <option key={idx + 1} value={(idx + 1).toString()}>{name}</option>
+                                        ))}
+                                        <option value="all">All Months (Overall)</option>
+                                    </>
+                                )}
+                            </select>
+                        </div>
+                        <div className="col-md-2">
+                            <label className="form-label fw-bold small text-muted">
                                 <i className="bi bi-calendar3 me-1"></i>Year <span className="text-danger">*</span>
                             </label>
                             <input
@@ -1482,7 +2007,7 @@ export default function CollectFeePage() {
                                 style={{ cursor: 'not-allowed' }}
                             />
                         </div>
-                        <div className="col-md-3">
+                        <div className="col-md-2">
                             <label className="form-label fw-bold small text-muted">
                                 <i className="bi bi-circle-half me-1"></i>Status
                             </label>
@@ -1495,11 +2020,11 @@ export default function CollectFeePage() {
                                 <option value="satteled">Settled / Trusted</option>
                             </select>
                         </div>
-                        <div className="col-md-3">
-                            <button className="btn w-100 fw-bold" onClick={loadSlips} disabled={loading}
+                        <div className="col-md-2">
+                            <button className="btn w-100 fw-bold" onClick={() => loadSlips()} disabled={loading}
                                 style={{ backgroundColor: 'var(--primary-teal)', color: '#fff', borderRadius: 8, height: 38 }}>
                                 {loading ? <span className="spinner-border spinner-border-sm me-1" /> : <i className="bi bi-search me-1"></i>}
-                                {loading ? 'Loading...' : 'Load Slips'}
+                                {loading ? 'Loading...' : 'Load'}
                             </button>
                         </div>
                     </div>
@@ -1510,7 +2035,24 @@ export default function CollectFeePage() {
                             <i className="bi bi-info-circle me-1"></i>
                             {filtered.length} voucher{filtered.length !== 1 ? 's' : ''} shown
                             {search ? ` matching "${search}"` : ''}
+                            {` · ${getSelectedMonthLabel()} ${year}`}
                             {selectedClass ? ` · ${classes.find(c => c.class_id.toString() === selectedClass)?.class_name || ''}` : ' · All Classes'}
+                        </div>
+                    )}
+
+                    {/* Search fallback when no vouchers found in active month */}
+                    {loaded && filtered.length === 0 && search && selectedMonth !== 'all' && (
+                        <div className="alert alert-light border mt-3 text-center small text-muted py-2">
+                            No vouchers found for &quot;{search}&quot; in {getSelectedMonthLabel()}.
+                            <button 
+                                className="btn btn-link btn-sm p-0 ms-2 text-decoration-none fw-bold"
+                                onClick={() => {
+                                    setSelectedMonth('all');
+                                    loadSlips('all');
+                                }}
+                            >
+                                Search in All Months <i className="bi bi-arrow-right"></i>
+                            </button>
                         </div>
                     )}
                 </div>
@@ -1520,7 +2062,7 @@ export default function CollectFeePage() {
             {stats && loaded && (
                 <div className="row g-3 mb-4">
                     {[
-                        { label: 'Total Vouchers', value: allGroups.length, icon: 'bi-receipt', color: 'var(--primary-teal)', sub: `${slips.length} slips · ${year}` },
+                        { label: 'Total Vouchers', value: allGroups.length, icon: 'bi-receipt', color: 'var(--primary-teal)', sub: `${slips.length} slips · ${getSelectedMonthLabel()} ${year}` },
                         { label: 'Total Amount', value: fmt(stats.total_amount), icon: 'bi-currency-exchange', color: 'var(--primary-dark)', sub: `${statsBreakdown.total} student(s)` },
                         { label: 'Collected', value: fmt(stats.paid_amount), icon: 'bi-check-circle-fill', color: '#198754', sub: `${collectionPct}% of total` },
                         { label: 'Pending', value: fmt(totalDue), icon: 'bi-hourglass-split', color: '#dc3545', sub: `${statsBreakdown.unpaid} unpaid · ${statsBreakdown.partial} partial${statsBreakdown.settled ? ` · ${statsBreakdown.settled} settled/trusted` : ''}` },
@@ -1547,7 +2089,20 @@ export default function CollectFeePage() {
                         <div className="card border-0 shadow-sm">
                             <div className="card-body py-2 px-4">
                                 <div className="d-flex justify-content-between small text-muted mb-1">
-                                    <span className="fw-semibold">Collection Progress</span>
+                                    <span className="fw-semibold">
+                                        Collection Progress
+                                        {selectedMonth && selectedMonth !== 'all' && (
+                                            <span className="badge bg-light text-dark border ms-2 fw-medium" style={{ fontSize: '0.75rem' }}>
+                                                <i className="bi bi-calendar-check me-1 text-teal"></i>
+                                                {getSelectedMonthLabel()} {year}
+                                            </span>
+                                        )}
+                                        {selectedMonth === 'all' && (
+                                            <span className="badge bg-light text-muted border ms-2 fw-medium" style={{ fontSize: '0.75rem' }}>
+                                                All Months · {year}
+                                            </span>
+                                        )}
+                                    </span>
                                     <span className="fw-bold" style={{ color: 'var(--primary-teal)' }}>
                                         {collectionPct}% <span className="fw-normal text-muted" style={{ fontSize: '0.72rem' }}>({fmt(stats.paid_amount)} / {fmt(stats.total_amount)})</span>
                                     </span>
@@ -1650,7 +2205,7 @@ export default function CollectFeePage() {
                                             const isTrustedGroup = g.is_trusted;
                                             const members = g.family_members || [];
                                             const groupTotalPaid = g.slips.reduce((sum, s) => sum + parseFloat(s.paid_amount as any || 0), 0);
-                                            const isSettledAccount = ['satteled', 'settled'].includes((g.status || '').toLowerCase()) || isTrustedGroup;
+                                            const isSettledAccount = ['satteled', 'settled'].includes((g.status || '').toLowerCase());
                                             const groupNetBilled = isSettledAccount ? groupTotalPaid : (groupTotalPaid + g.balance);
                                             return (
                                                 <tr key={g.key} style={{ borderBottom: '1px solid #f0f0f0' }}>
@@ -1735,6 +2290,13 @@ export default function CollectFeePage() {
                                                             {isTrustedGroup && parseFloat(g.latest_unpaid.total_amount as any) <= 0 ? 'Free Tuition • ' : ''}
                                                             {g.slips.length > 1 ? `Latest: ${fmt(parseFloat(g.latest_unpaid.total_amount as any))} (${MONTHS[(g.latest_unpaid.month ?? 1) - 1]?.slice(0, 3)})` : `${MONTHS[(g.latest_unpaid.month ?? 1) - 1]?.slice(0, 3)} ${g.latest_unpaid.year} Slip`}
                                                         </div>
+                                                        {g.latest_unpaid.class_collected_amount && g.latest_unpaid.class_collected_amount > 0 ? (
+                                                            <div className="mt-0.5">
+                                                                <span className="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle py-0.5 px-1" style={{ fontSize: '0.62rem' }} title={`PKR ${g.latest_unpaid.class_collected_amount} Exam Fee collected by teacher in class`}>
+                                                                    <i className="bi bi-mortarboard-fill me-1"></i>PKR {g.latest_unpaid.class_collected_amount.toLocaleString('en-PK')} in Class
+                                                                </span>
+                                                            </div>
+                                                        ) : null}
                                                     </td>
                                                     <td className="px-2 text-end fw-bold" style={{ color: '#198754' }}>
                                                         {groupTotalPaid > 0
@@ -1769,16 +2331,32 @@ export default function CollectFeePage() {
                                                     </td>
                                                     <td className="px-2 text-center">
                                                         {g.balance <= 0 || g.latest_unpaid.is_active_year === false ? (
-                                                            <button className="btn btn-sm" style={{ fontSize: '0.72rem', backgroundColor: '#e8f5e9', color: '#198754', border: '1px solid #c3e6cb', borderRadius: 6 }}
-                                                                onClick={() => openPayModal(g.latest_paid || g.latest_slip)}>
-                                                                <i className="bi bi-eye me-1"></i>{g.latest_unpaid.is_active_year === false ? 'View Slip' : 'History'}
-                                                            </button>
+                                                            <div className="d-flex gap-1 justify-content-center">
+                                                                <button className="btn btn-sm" style={{ fontSize: '0.72rem', backgroundColor: '#e8f5e9', color: '#198754', border: '1px solid #c3e6cb', borderRadius: 6 }}
+                                                                    onClick={() => openPayModal(g.latest_paid || g.latest_slip)}>
+                                                                    <i className="bi bi-eye me-1"></i>{g.latest_unpaid.is_active_year === false ? 'View Slip' : 'History'}
+                                                                </button>
+                                                                {hasPermission('fees', 'write') && g.latest_slip.is_active_year !== false && (
+                                                                    <button className="btn btn-sm fw-semibold" title="Add Extra Charge (Same Month or Next Month)"
+                                                                        style={{ fontSize: '0.72rem', backgroundColor: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', borderRadius: 6 }}
+                                                                        onClick={() => openExtraChargeModal(g.latest_slip)}>
+                                                                        <i className="bi bi-plus-circle me-1"></i>Extra
+                                                                    </button>
+                                                                )}
+                                                            </div>
                                                         ) : (
                                                             <div className="d-flex gap-1 justify-content-center">
                                                                 <button className="btn btn-sm fw-bold" style={{ fontSize: '0.72rem', backgroundColor: 'var(--accent-orange)', color: '#fff', borderRadius: 6, border: 'none' }}
                                                                     onClick={() => openPayModal(g.latest_unpaid)}>
                                                                     <i className="bi bi-cash me-1"></i>Collect
                                                                 </button>
+                                                                {hasPermission('fees', 'write') && (
+                                                                    <button className="btn btn-sm fw-semibold" title="Add Extra Charge (Same Month or Next Month)"
+                                                                        style={{ fontSize: '0.72rem', backgroundColor: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', borderRadius: 6 }}
+                                                                        onClick={() => openExtraChargeModal(g.latest_unpaid)}>
+                                                                        <i className="bi bi-plus-circle me-1"></i>Extra
+                                                                    </button>
+                                                                )}
                                                                 {g.has_payments && (
                                                                     <button className="btn btn-sm" title="Reverse a payment" style={{ fontSize: '0.72rem', backgroundColor: '#fff0f0', color: '#dc3545', border: '1px solid #f5c2c7', borderRadius: 6 }}
                                                                         onClick={() => openPayModal(g.latest_paid || g.latest_slip)}>
@@ -1947,6 +2525,17 @@ export default function CollectFeePage() {
                                                                                             )}
                                                                                         </div>
                                                                                         {item.note && <div className="text-muted" style={{ fontSize: '0.72rem' }}>{item.note}</div>}
+                                                                                        {item.class_collected_amount && item.class_collected_amount > 0 ? (
+                                                                                            <div className="text-warning-emphasis fw-semibold mt-0.5" style={{ fontSize: '0.7rem' }}>
+                                                                                                <i className="bi bi-mortarboard-fill text-warning me-1"></i>
+                                                                                                PKR {item.class_collected_amount.toLocaleString('en-PK')} collected in class
+                                                                                                {item.class_collected_students && item.class_collected_students.length > 0 && (
+                                                                                                    <span className="text-muted ms-1">
+                                                                                                        ({item.class_collected_students.map((st: any) => `${st.name}${st.class_name ? ` - ${st.class_name}` : ''}`).join(', ')})
+                                                                                                    </span>
+                                                                                                )}
+                                                                                            </div>
+                                                                                        ) : null}
                                                                                     </td>
                                                                                     <td className="py-1 text-end fw-semibold" style={{ color: 'var(--primary-dark)' }}>
                                                                                         {fmt(itemAmt)}
@@ -1983,7 +2572,14 @@ export default function CollectFeePage() {
                                                                     </span>
                                                                 </div>
                                                             </div>
-                                                            <div>
+                                                            <div className="d-flex gap-2 align-items-center">
+                                                                {slip.is_active_year !== false && hasPermission('fees', 'write') && (
+                                                                    <button className="btn btn-sm fw-semibold"
+                                                                        style={{ fontSize: '0.74rem', backgroundColor: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', borderRadius: 6 }}
+                                                                        onClick={() => openExtraChargeModal(slip)}>
+                                                                        <i className="bi bi-plus-circle me-1"></i>Extra
+                                                                    </button>
+                                                                )}
                                                                 {slip.is_active_year === false ? (
                                                                     <button className="btn btn-sm btn-outline-secondary"
                                                                         onClick={() => { setSlipPickerGroup(null); openPayModal(slip); }}>
@@ -2050,16 +2646,28 @@ export default function CollectFeePage() {
                                         </div>
                                     </div>
                                     <div className="d-flex align-items-center gap-2">
+                                        {hasPermission('fees', 'write') && activeSlip.is_active_year !== false && (
+                                            <button
+                                                type="button"
+                                                className="btn btn-sm fw-bold d-flex align-items-center gap-1 shadow-sm"
+                                                style={{ fontSize: '0.78rem', borderRadius: 8, padding: '5px 12px', backgroundColor: '#eef2ff', color: '#3730a3', border: '1px solid #c7d2fe' }}
+                                                title="Add Extra Fee Head (Same Month or Next Month)"
+                                                onClick={() => openExtraChargeModal(activeSlip)}
+                                            >
+                                                <i className="bi bi-plus-circle-fill"></i>
+                                                <span>+ Extra Charge</span>
+                                            </button>
+                                        )}
                                         {(parseFloat(activeSlip.paid_amount as any || 0) > 0 || slipPayments.length > 0) && (
                                             <button
                                                 type="button"
                                                 className="btn btn-sm btn-light fw-bold text-success d-flex align-items-center gap-1 shadow-sm"
-                                                style={{ borderRadius: 6, fontSize: '0.75rem', padding: '5px 10px' }}
+                                                style={{ fontSize: '0.78rem', borderRadius: 8, padding: '5px 12px' }}
+                                                title="Print Latest Receiving Invoice"
                                                 onClick={() => printLatestReceipt()}
-                                                title="Print Receiving Invoice"
                                             >
-                                                <i className="bi bi-printer-fill"></i>
-                                                <span className="d-none d-sm-inline">Print Invoice</span>
+                                                <i className="bi bi-printer-fill fs-6"></i>
+                                                <span>Print Invoice</span>
                                             </button>
                                         )}
                                         <button className="btn-close btn-close-white" onClick={() => setPayModal(false)} />
@@ -2123,23 +2731,6 @@ export default function CollectFeePage() {
                                             </div>
                                         </div>
                                     )}
-
-                                    {/* Fee breakdown (Hidden as per request)
-                                    {activeSlip.line_items && activeSlip.line_items.length > 0 && (
-                                        <div className="mb-3">
-                                            <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--primary-dark)', marginBottom: 4 }}>Fee Breakdown</div>
-                                            <div className="rounded overflow-hidden" style={{ border: '1px solid #e9ecef' }}>
-                                                {activeSlip.line_items.map((li, i) => (
-                                                    <div key={i} className="d-flex justify-content-between align-items-center px-3 py-1"
-                                                        style={{ backgroundColor: i % 2 === 0 ? '#fff' : '#f8f9fa', fontSize: '0.78rem' }}>
-                                                        <span style={{ color: '#555' }}>{li.head_name}{li.note ? <span className="text-muted ms-1">({li.note})</span> : ''}</span>
-                                                        <span className="fw-bold" style={{ color: 'var(--primary-dark)' }}>{fmt(parseFloat(li.amount as any))}</span>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    )} 
-                                    */}
 
                                     {/* Payment history always visible so Delete and Print buttons are always accessible */}
                                     <div className="mb-3">
@@ -2214,6 +2805,46 @@ export default function CollectFeePage() {
                                             </div>
                                         )}
                                     </div>
+
+                                    {/* Scheduled Next-Month Extra Charges */}
+                                    {activeSlip.pending_adjustments && activeSlip.pending_adjustments.length > 0 && (
+                                        <div className="mb-3 p-2.5 rounded-3" style={{ backgroundColor: '#eef2ff', border: '1px solid #c7d2fe' }}>
+                                            <div className="d-flex justify-content-between align-items-center mb-1.5">
+                                                <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#3730a3' }}>
+                                                    <i className="bi bi-calendar-plus me-1"></i>Scheduled Next-Month Extra Charges ({activeSlip.pending_adjustments.length})
+                                                </span>
+                                            </div>
+                                            <div className="d-flex flex-column gap-1.5">
+                                                {activeSlip.pending_adjustments.map(adj => (
+                                                    <div key={adj.adjustment_id} className="d-flex justify-content-between align-items-center bg-white rounded px-2.5 py-1.5 border" style={{ fontSize: '0.76rem' }}>
+                                                        <div>
+                                                            <span className="fw-bold text-dark">{adj.head_name}</span>
+                                                            {adj.target_month && adj.target_year && (
+                                                                <span className="badge bg-indigo-subtle text-primary border ms-2" style={{ fontSize: '0.68rem' }}>
+                                                                    {MONTHS[(adj.target_month - 1) % 12]} {adj.target_year}
+                                                                </span>
+                                                            )}
+                                                            {adj.reason && <span className="text-muted ms-2">· {adj.reason}</span>}
+                                                        </div>
+                                                        <div className="d-flex align-items-center gap-2">
+                                                            <span className="fw-bold text-primary">{fmt(parseFloat(adj.amount as any || 0))}</span>
+                                                            {hasPermission('fees', 'write') && activeSlip.is_active_year !== false && (
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn btn-sm btn-outline-danger py-0 px-1.5"
+                                                                    style={{ fontSize: '0.7rem', borderRadius: 5 }}
+                                                                    title="Cancel scheduled charge"
+                                                                    onClick={() => handleCancelPendingAdjustment(adj.adjustment_id, adj.head_name)}
+                                                                >
+                                                                    <i className="bi bi-x-lg"></i>
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
 
                                     {/* Payment Form */}
                                     {!isModalSlipSettled && activeSlip.status !== 'paid' && activeSlip.is_active_year !== false && (
@@ -2416,8 +3047,24 @@ export default function CollectFeePage() {
                                                                     const rem = (amtB - paid).toFixed(2);
                                                                     const remNum = Math.max(0, parseFloat(rem) || 0);
 
-                                                                    const isLateFine = (item.head_name || '').toLowerCase().includes('late') || (item.head_name || '').toLowerCase().includes('fine');
+                                                                    const isLateFine = isLateFineHead(item.head_name, item.fine_after_day);
                                                                     const isWaived = item.item_id ? waivedItemIds.includes(item.item_id) : false;
+                                                                    const hnLower = (item.head_name || '').trim().toLowerCase();
+                                                                    const isDeletableExtraItem = Boolean(
+                                                                        item.item_id &&
+                                                                        paid <= 0 &&
+                                                                        amtB > 0 &&
+                                                                        !item.class_collected_amount &&
+                                                                        item.head_type !== 'prev_balance' &&
+                                                                        !hnLower.includes('advance fee adjusted') &&
+                                                                        !hnLower.includes('previous balance') &&
+                                                                        !hnLower.includes('opening balance') &&
+                                                                        !hnLower.includes('tuition') &&
+                                                                        !hnLower.includes('family monthly fee') &&
+                                                                        !hnLower.includes('monthly fee') &&
+                                                                        activeSlip.is_active_year !== false &&
+                                                                        hasPermission('fees', 'write')
+                                                                    );
 
                                                                     let isFineDatePassed = true;
                                                                     if (isLateFine && activeSlip.due_date) {
@@ -2444,13 +3091,45 @@ export default function CollectFeePage() {
                                                                     elements.push(
                                                                         <div key={'other-' + (keyIdx++)} className="d-flex flex-wrap justify-content-between align-items-center bg-white p-2.5 rounded-3 border shadow-sm gap-2">
                                                                             <div className="d-flex flex-column flex-grow-1 min-w-0 me-2" style={{ maxWidth: '100%' }}>
-                                                                                <span className="text-dark fw-bold text-truncate" style={{ fontSize: '0.88rem' }}>
-                                                                                    {item.head_name || 'Previous Balance'}
-                                                                                </span>
+                                                                                <div className="d-flex align-items-center gap-1.5 flex-wrap">
+                                                                                    <span className="text-dark fw-bold text-truncate" style={{ fontSize: '0.88rem' }}>
+                                                                                        {item.head_name || 'Previous Balance'}
+                                                                                    </span>
+                                                                                    {isDeletableExtraItem && (
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            className="btn btn-sm btn-link text-danger p-0 ms-1"
+                                                                                            title="Remove unpaid extra charge"
+                                                                                            onClick={() => handleRemoveLineItem(activeSlip.slip_id, item.item_id, item.head_name)}
+                                                                                            style={{ lineHeight: 1 }}
+                                                                                        >
+                                                                                            <i className="bi bi-trash3" style={{ fontSize: '0.8rem' }}></i>
+                                                                                        </button>
+                                                                                    )}
+                                                                                </div>
                                                                                 <span className="text-muted" style={{ fontSize: '0.72rem' }}>
                                                                                     Billed: {amtB.toLocaleString('en-PK')} {paid > 0 ? ' • Paid: ' + paid.toLocaleString('en-PK') : ''}
                                                                                     {item.is_waived ? ' • Waived off' : ''}
+                                                                                    {item.note ? ` · ${item.note}` : ''}
                                                                                 </span>
+                                                                                {item.class_collected_amount && item.class_collected_amount > 0 ? (
+                                                                                    <div className="mt-1.5 p-2 rounded-2 border border-warning-subtle bg-warning-subtle text-dark" style={{ fontSize: '0.74rem', maxWidth: '100%' }}>
+                                                                                        <div className="d-flex align-items-center gap-1 fw-bold text-warning-emphasis">
+                                                                                            <i className="bi bi-mortarboard-fill text-warning"></i>
+                                                                                            <span>Collected in Class (PKR {item.class_collected_amount.toLocaleString('en-PK')} deducted):</span>
+                                                                                        </div>
+                                                                                        {item.class_collected_students && item.class_collected_students.length > 0 && (
+                                                                                            <div className="d-flex flex-wrap gap-1 mt-1">
+                                                                                                {item.class_collected_students.map((st: any, sIdx: number) => (
+                                                                                                    <span key={sIdx} className="badge bg-white text-dark border border-warning-subtle py-1 px-1.5 fw-semibold" style={{ fontSize: '0.68rem' }}>
+                                                                                                        <i className="bi bi-person-check text-success me-1"></i>
+                                                                                                        {st.name} {st.class_name ? `(${st.class_name})` : ''} — PKR {st.amount.toLocaleString('en-PK')}
+                                                                                                    </span>
+                                                                                                ))}
+                                                                                            </div>
+                                                                                        )}
+                                                                                    </div>
+                                                                                ) : null}
                                                                             </div>
                                                                             <div className="d-flex align-items-center gap-2 flex-wrap ms-auto">
                                                                                 {isLateFine && (
@@ -2483,6 +3162,12 @@ export default function CollectFeePage() {
                                                                                     </span>
                                                                                 )}
 
+                                                                                {remNum <= 0 && item.class_collected_amount && item.class_collected_amount > 0 && (
+                                                                                    <span className="badge bg-success-subtle text-success border border-success-subtle fw-bold py-1.5 px-2" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                                                                                        <i className="bi bi-check-circle-fill me-1"></i>Class Paid
+                                                                                    </span>
+                                                                                )}
+
                                                                                 <div className="input-group input-group-sm w-auto" style={{ width: '130px', maxWidth: '140px' }}>
                                                                                     <span className="input-group-text bg-light text-muted small px-2 fw-bold" style={{ fontSize: '0.78rem' }}>PKR</span>
                                                                                     <input type="number" className="form-control form-control-sm text-end fw-bold no-spinner" placeholder="0"
@@ -2502,7 +3187,7 @@ export default function CollectFeePage() {
                                                                                             setHeadPayVals({ ...headPayVals, [headId]: val > 0 ? val.toString() : '' });
                                                                                         }}
                                                                                         style={{ fontSize: '0.9rem', fontWeight: 600, padding: '4px 8px' }}
-                                                                                        disabled={(remNum <= 0 && paid > 0) || isWaived || (!isFineDatePassed && isLateFine)}
+                                                                                        disabled={(remNum <= 0) || isWaived || (!isFineDatePassed && isLateFine)}
                                                                                         min="0" />
                                                                                 </div>
                                                                             </div>
@@ -2607,7 +3292,7 @@ export default function CollectFeePage() {
                                                                 const updatedHeads = { ...headPayVals };
                                                                 activeSlip.line_items.forEach((item: any) => {
                                                                     const headId = item.item_id ? item.item_id.toString() : item.head_name;
-                                                                    const isLateFine = (item.head_name || '').toLowerCase().includes('late') || (item.head_name || '').toLowerCase().includes('fine');
+                                                                    const isLateFine = isLateFineHead(item.head_name, item.fine_after_day);
                                                                     if (isLateFine && activeSlip.due_date) {
                                                                         let cutoff = new Date(activeSlip.due_date);
                                                                         if (item.fine_after_day && parseInt(item.fine_after_day) > 0) {
@@ -2843,6 +3528,245 @@ export default function CollectFeePage() {
                                             <><span className="spinner-border spinner-border-sm me-1" />Saving...</>
                                         ) : (
                                             <><i className="bi bi-check-circle me-1"></i>Save & Update Fee</>
+                                        )}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </>
+            )}
+
+            {/* ── Extra Charge Modal (Same Month Cases A/B + Next Month Scheduling) ── */}
+            {extraChargeModal && extraChargeModal.isOpen && (
+                <>
+                    <div className="modal-backdrop fade show" style={{ zIndex: 1060 }} onClick={() => !extraChargeModal.saving && setExtraChargeModal(null)} />
+                    <div className="modal fade show d-block" style={{ zIndex: 1065 }} tabIndex={-1}>
+                        <div className="modal-dialog modal-dialog-centered">
+                            <div className="modal-content border-0 shadow-lg" style={{ borderRadius: 16 }}>
+                                <div className="modal-header border-0 pb-2 pt-3 px-4" style={{ background: 'linear-gradient(135deg, #312e81 0%, #4338ca 100%)', borderRadius: '16px 16px 0 0' }}>
+                                    <div className="text-white">
+                                        <h6 className="modal-title fw-bold mb-0">
+                                            <i className="bi bi-plus-circle-fill me-2"></i>Add Extra Fee Charge
+                                        </h6>
+                                        <div style={{ fontSize: '0.76rem', opacity: 0.85 }}>
+                                            {extraChargeModal.slip.first_name} {extraChargeModal.slip.last_name} · {MONTHS[(extraChargeModal.slip.month - 1) % 12]} {extraChargeModal.slip.year} (Slip #{extraChargeModal.slip.slip_id})
+                                        </div>
+                                    </div>
+                                    <button type="button" className="btn-close btn-close-white" disabled={extraChargeModal.saving} onClick={() => setExtraChargeModal(null)} />
+                                </div>
+
+                                <div className="modal-body px-4 py-3" style={{ background: '#f8fafc' }}>
+                                    {extraChargeModal.error && (
+                                        <div className="alert alert-danger py-2 px-3 small mb-3 border-0 shadow-sm">
+                                            <i className="bi bi-exclamation-triangle-fill me-1"></i>{extraChargeModal.error}
+                                        </div>
+                                    )}
+
+                                    {/* Mode selector */}
+                                    <div className="mb-3">
+                                        <label className="form-label small fw-bold text-muted mb-1.5">When to Apply Charge?</label>
+                                        <div className="row g-2">
+                                            <div className="col-6">
+                                                <button
+                                                    type="button"
+                                                    disabled={extraChargeModal.saving}
+                                                    onClick={() => setExtraChargeModal({ ...extraChargeModal, mode: 'same_month', error: null })}
+                                                    className={`btn btn-sm w-100 text-start p-2.5 border ${extraChargeModal.mode === 'same_month' ? 'border-primary bg-primary-subtle text-primary-emphasis fw-bold' : 'bg-white text-dark'}`}
+                                                    style={{ borderRadius: 10 }}
+                                                >
+                                                    <div style={{ fontSize: '0.8rem' }}><i className="bi bi-receipt me-1"></i>Same Month</div>
+                                                    <div className="text-muted fw-normal" style={{ fontSize: '0.7rem' }}>
+                                                        {MONTHS[(extraChargeModal.slip.month - 1) % 12]} {extraChargeModal.slip.year} Voucher
+                                                    </div>
+                                                </button>
+                                            </div>
+                                            <div className="col-6">
+                                                <button
+                                                    type="button"
+                                                    disabled={extraChargeModal.saving}
+                                                    onClick={() => setExtraChargeModal({ ...extraChargeModal, mode: 'next_month', openCollectAfterSave: false, error: null })}
+                                                    className={`btn btn-sm w-100 text-start p-2.5 border ${extraChargeModal.mode === 'next_month' ? 'border-primary bg-primary-subtle text-primary-emphasis fw-bold' : 'bg-white text-dark'}`}
+                                                    style={{ borderRadius: 10 }}
+                                                >
+                                                    <div style={{ fontSize: '0.8rem' }}><i className="bi bi-calendar-plus me-1"></i>Next Month</div>
+                                                    <div className="text-muted fw-normal" style={{ fontSize: '0.7rem' }}>
+                                                        Auto-add on future slip
+                                                    </div>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {extraChargeModal.mode === 'same_month' && extraChargeModal.slip.status === 'paid' && (
+                                        <div className="alert alert-info py-2 px-3 small mb-3 border-0" style={{ backgroundColor: '#e0f2fe', color: '#075985' }}>
+                                            <i className="bi bi-info-circle-fill me-1"></i>
+                                            This voucher is currently <strong>Paid</strong>. Adding this charge will reopen it as <strong>Partial</strong> with the new extra balance (previous payment history stays intact).
+                                        </div>
+                                    )}
+
+                                    {/* Next month target month/year */}
+                                    {extraChargeModal.mode === 'next_month' && (
+                                        <div className="row g-2 mb-3">
+                                            <div className="col-7">
+                                                <label className="form-label small fw-bold text-muted mb-1">Target Month</label>
+                                                <select
+                                                    className="form-select form-select-sm"
+                                                    disabled={extraChargeModal.saving}
+                                                    value={extraChargeModal.targetMonth}
+                                                    onChange={e => setExtraChargeModal({ ...extraChargeModal, targetMonth: parseInt(e.target.value, 10) })}
+                                                >
+                                                    {MONTHS.map((mName, idx) => (
+                                                        <option key={idx + 1} value={idx + 1}>{mName}</option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                            <div className="col-5">
+                                                <label className="form-label small fw-bold text-muted mb-1">Target Year</label>
+                                                <input
+                                                    type="number"
+                                                    className="form-control form-control-sm"
+                                                    disabled={extraChargeModal.saving}
+                                                    value={extraChargeModal.targetYear}
+                                                    onChange={e => setExtraChargeModal({ ...extraChargeModal, targetYear: parseInt(e.target.value, 10) || extraChargeModal.slip.year })}
+                                                />
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* Fee Head Selection */}
+                                    <div className="mb-3">
+                                        <label className="form-label small fw-bold text-muted mb-1">Fee Head <span className="text-danger">*</span></label>
+                                        <select
+                                            className="form-select form-select-sm"
+                                            disabled={extraChargeModal.saving}
+                                            value={extraChargeModal.headId}
+                                            onChange={e => {
+                                                const val = e.target.value;
+                                                const matched = feeHeads.find(h => h.head_id.toString() === val);
+                                                setExtraChargeModal({
+                                                    ...extraChargeModal,
+                                                    headId: val,
+                                                    amount: matched && Number(matched.default_amount) > 0 ? String(matched.default_amount) : extraChargeModal.amount,
+                                                    error: null
+                                                });
+                                            }}
+                                        >
+                                            {feeHeads
+                                                .filter(h => {
+                                                    const ht = (h.head_type || '').toLowerCase();
+                                                    const hn = (h.head_name || '').trim().toLowerCase();
+                                                    return ht !== 'prev_balance' && hn !== 'tuition fee' && hn !== 'family monthly fee' && hn !== 'monthly fee';
+                                                })
+                                                .map(h => (
+                                                    <option key={h.head_id} value={h.head_id.toString()}>
+                                                        {h.head_name} {Number(h.default_amount) > 0 ? `(Default: PKR ${Number(h.default_amount).toLocaleString('en-PK')})` : ''}
+                                                    </option>
+                                                ))}
+                                            <option value="custom">+ Custom / Other Head Name...</option>
+                                        </select>
+                                    </div>
+
+                                    {extraChargeModal.headId === 'custom' && (
+                                        <div className="mb-3">
+                                            <label className="form-label small fw-bold text-muted mb-1">Custom Head Name <span className="text-danger">*</span></label>
+                                            <input
+                                                type="text"
+                                                className="form-control form-control-sm"
+                                                placeholder="e.g. Lab Breakage Fine, Tour Fee, Practical Fee"
+                                                disabled={extraChargeModal.saving}
+                                                value={extraChargeModal.customHeadName}
+                                                onChange={e => setExtraChargeModal({ ...extraChargeModal, customHeadName: e.target.value })}
+                                            />
+                                        </div>
+                                    )}
+
+                                    {/* Target child selector on multi-child family slips */}
+                                    {extraChargeModal.slip.is_family_slip && extraChargeModal.slip.family_members && extraChargeModal.slip.family_members.length > 1 && (
+                                        <div className="mb-3">
+                                            <label className="form-label small fw-bold text-muted mb-1">Specific Child? (Optional)</label>
+                                            <select
+                                                className="form-select form-select-sm"
+                                                disabled={extraChargeModal.saving}
+                                                value={extraChargeModal.targetStudentId}
+                                                onChange={e => setExtraChargeModal({ ...extraChargeModal, targetStudentId: e.target.value })}
+                                            >
+                                                <option value="">Whole Family / General</option>
+                                                {extraChargeModal.slip.family_members.map(m => (
+                                                    <option key={m.student_id} value={m.student_id.toString()}>
+                                                        {m.first_name} {m.last_name} ({m.class_name})
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                    )}
+
+                                    <div className="row g-2 mb-2">
+                                        <div className="col-5">
+                                            <label className="form-label small fw-bold text-muted mb-1">Amount (PKR) <span className="text-danger">*</span></label>
+                                            <input
+                                                type="number"
+                                                min="1"
+                                                className="form-control form-control-sm fw-bold"
+                                                placeholder="e.g. 500"
+                                                disabled={extraChargeModal.saving}
+                                                value={extraChargeModal.amount}
+                                                onChange={e => setExtraChargeModal({ ...extraChargeModal, amount: e.target.value })}
+                                            />
+                                        </div>
+                                        <div className="col-7">
+                                            <label className="form-label small fw-bold text-muted mb-1">Note / Reason (Optional)</label>
+                                            <input
+                                                type="text"
+                                                className="form-control form-control-sm"
+                                                placeholder="e.g. Science lab glassware"
+                                                disabled={extraChargeModal.saving}
+                                                value={extraChargeModal.note}
+                                                onChange={e => setExtraChargeModal({ ...extraChargeModal, note: e.target.value })}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    {extraChargeModal.mode === 'same_month' && !payModal && (
+                                        <div className="form-check mt-2">
+                                            <input
+                                                id="openCollectAfterSaveCheck"
+                                                type="checkbox"
+                                                className="form-check-input"
+                                                checked={extraChargeModal.openCollectAfterSave}
+                                                onChange={e => setExtraChargeModal({ ...extraChargeModal, openCollectAfterSave: e.target.checked })}
+                                                disabled={extraChargeModal.saving}
+                                            />
+                                            <label htmlFor="openCollectAfterSaveCheck" className="form-check-label small text-dark fw-semibold">
+                                                Open Collect / Print Receipt right after saving
+                                            </label>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className="modal-footer border-0 px-4 pb-3 pt-1 d-flex justify-content-end gap-2" style={{ background: '#f8fafc', borderRadius: '0 0 16px 16px' }}>
+                                    <button
+                                        type="button"
+                                        className="btn btn-sm btn-outline-secondary px-3"
+                                        disabled={extraChargeModal.saving}
+                                        onClick={() => setExtraChargeModal(null)}
+                                        style={{ borderRadius: 8 }}
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="btn btn-sm px-4 fw-bold text-white"
+                                        disabled={extraChargeModal.saving}
+                                        onClick={handleSaveExtraCharge}
+                                        style={{ backgroundColor: '#4338ca', borderRadius: 8 }}
+                                    >
+                                        {extraChargeModal.saving ? (
+                                            <><span className="spinner-border spinner-border-sm me-1" />Saving...</>
+                                        ) : extraChargeModal.mode === 'next_month' ? (
+                                            <><i className="bi bi-calendar-check me-1"></i>Schedule for Next Month</>
+                                        ) : (
+                                            <><i className="bi bi-check-circle me-1"></i>Add to Current Voucher</>
                                         )}
                                     </button>
                                 </div>
