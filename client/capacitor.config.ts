@@ -22,6 +22,9 @@ const config: CapacitorConfig = {
       showSpinner: false,
       androidSpinnerStyle: "large",
       spinnerColor: "#f97316"
+    },
+    Geolocation: {
+      permissions: ['location']
     }
   }
 };
