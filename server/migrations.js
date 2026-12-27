@@ -300,10 +300,18 @@ async function runEssentialMigrations() {
 
             -- Fees & Exam Collections Academic Year Migration
             ALTER TABLE exam_fee_collections ADD COLUMN IF NOT EXISTS academic_year_id INTEGER REFERENCES academic_years(id) ON DELETE SET NULL;
+            ALTER TABLE exam_fee_collections ADD COLUMN IF NOT EXISTS collection_source VARCHAR(20) DEFAULT 'Class';
+            ALTER TABLE exam_fee_collections ADD COLUMN IF NOT EXISTS month INTEGER;
+            ALTER TABLE exam_fee_collections ADD COLUMN IF NOT EXISTS year INTEGER;
+            ALTER TABLE exam_fee_collections ADD COLUMN IF NOT EXISTS fee_slip_id INTEGER REFERENCES monthly_fee_slips(slip_id) ON DELETE SET NULL;
             CREATE INDEX IF NOT EXISTS idx_efc_academic_year ON exam_fee_collections(academic_year_id);
+            CREATE INDEX IF NOT EXISTS idx_efc_student_month_year ON exam_fee_collections(student_id, month, year);
+            CREATE INDEX IF NOT EXISTS idx_efc_source ON exam_fee_collections(collection_source);
             UPDATE exam_fee_collections SET academic_year_id = (SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1) WHERE academic_year_id IS NULL;
 
             ALTER TABLE monthly_fee_slips ADD COLUMN IF NOT EXISTS academic_year_id INTEGER REFERENCES academic_years(id) ON DELETE SET NULL;
+            ALTER TABLE monthly_fee_slips ADD COLUMN IF NOT EXISTS class_exam_deducted NUMERIC(10,2) DEFAULT 0;
+            ALTER TABLE slip_line_items ADD COLUMN IF NOT EXISTS class_exam_deducted NUMERIC(10,2) DEFAULT 0;
             CREATE INDEX IF NOT EXISTS idx_mfs_academic_year ON monthly_fee_slips(academic_year_id);
             UPDATE monthly_fee_slips SET academic_year_id = (SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1) WHERE academic_year_id IS NULL;
 
@@ -422,7 +430,7 @@ async function runEssentialMigrations() {
             WHERE role_level >= 80 OR LOWER(role_name) LIKE '%admin%' OR LOWER(role_name) LIKE '%principal%'
             ON CONFLICT (role_id, module_name) DO NOTHING;
 
-            -- 10. Staff Attendance Enhanced Biometrics & In/Out Columns
+            -- 10. Staff Attendance Enhanced Biometrics & In/Out Columns & Academic Year Migration
             ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS in_verified BOOLEAN DEFAULT FALSE;
             ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS out_verified BOOLEAN DEFAULT FALSE;
             ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS in_verification_mode VARCHAR(50);
@@ -432,6 +440,13 @@ async function runEssentialMigrations() {
             ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS in_marked_by INTEGER REFERENCES app_users(id);
             ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS out_marked_by INTEGER REFERENCES app_users(id);
             ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+            ALTER TABLE staff_attendance ADD COLUMN IF NOT EXISTS academic_year_id INTEGER REFERENCES academic_years(id) ON DELETE SET NULL;
+            CREATE INDEX IF NOT EXISTS idx_staff_att_academic_year ON staff_attendance(academic_year_id);
+            UPDATE staff_attendance SET academic_year_id = (SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1) WHERE academic_year_id IS NULL;
+
+            ALTER TABLE student_attendance ADD COLUMN IF NOT EXISTS academic_year_id INTEGER REFERENCES academic_years(id) ON DELETE SET NULL;
+            CREATE INDEX IF NOT EXISTS idx_student_att_academic_year ON student_attendance(academic_year_id);
+            UPDATE student_attendance SET academic_year_id = (SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1) WHERE academic_year_id IS NULL;
         `);
 
         // 11. Family Fee & Sibling Monthly Fee Auto-Sync Migration
@@ -454,13 +469,9 @@ async function runEssentialMigrations() {
             ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS advance_surplus NUMERIC(10,2) DEFAULT 0;
         `);
 
-
-        // 13. Priority Setting & Employee Attendance Toggle & Reactivation Support
-        console.log("   → Checking class_order, section_order, reactivation & employee attendance columns...");
+        // 13. Student Reactivation & Mid-Month Billing Support
+        console.log("   → Checking reactivation & deferred family adjustment tables/columns...");
         await client.query(`
-            ALTER TABLE classes ADD COLUMN IF NOT EXISTS class_order INTEGER;
-            ALTER TABLE sections ADD COLUMN IF NOT EXISTS section_order INTEGER;
-
             ALTER TABLE monthly_fee_slips ADD COLUMN IF NOT EXISTS generation_source VARCHAR(50) DEFAULT 'batch';
             ALTER TABLE monthly_fee_slips ADD COLUMN IF NOT EXISTS notes TEXT;
 
@@ -494,7 +505,45 @@ async function runEssentialMigrations() {
                 ADD COLUMN IF NOT EXISTS record_attendance BOOLEAN NOT NULL DEFAULT TRUE;
             ALTER TABLE employees
                 ADD COLUMN IF NOT EXISTS attendance_disabled_at DATE;
+
+            -- Ensure default 'Attendance Boy' role exists with 'attendance' dashboard
+            INSERT INTO app_roles (role_name, description, role_level, is_system_default, is_custom, dashboard_access)
+            VALUES ('Attendance Boy', 'Attendance Boy Role — Student & Staff daily attendance marking', 45, TRUE, FALSE, 'attendance')
+            ON CONFLICT (role_name) DO UPDATE
+                SET is_system_default = TRUE,
+                    is_custom = FALSE,
+                    dashboard_access = COALESCE(NULLIF(app_roles.dashboard_access, ''), 'attendance');
         `);
+
+        // Seed default Attendance Boy permissions (only if empty) & default Attendance user (non-employee)
+        const attRoleRes = await client.query("SELECT id FROM app_roles WHERE role_name = 'Attendance Boy' LIMIT 1");
+        if (attRoleRes.rows.length > 0) {
+            const attRoleId = attRoleRes.rows[0].id;
+            const permCountRes = await client.query("SELECT COUNT(*)::int AS cnt FROM role_permissions WHERE role_id = $1", [attRoleId]);
+            if ((permCountRes.rows[0]?.cnt || 0) === 0) {
+                await client.query(`
+                    INSERT INTO role_permissions (role_id, module_name, can_read, can_write, can_delete)
+                    VALUES
+                        ($1, 'dashboard', TRUE, FALSE, FALSE),
+                        ($1, 'attendance.students', TRUE, TRUE, FALSE),
+                        ($1, 'attendance.staff', TRUE, TRUE, FALSE)
+                    ON CONFLICT (role_id, module_name) DO NOTHING
+                `, [attRoleId]);
+            }
+
+            const attUserRes = await client.query("SELECT id FROM app_users WHERE LOWER(username) = LOWER('Attendance') LIMIT 1");
+            if (attUserRes.rows.length === 0) {
+                const bcrypt = require('bcryptjs');
+                const salt = await bcrypt.genSalt(10);
+                const hashedPwd = await bcrypt.hash('Attendace@123', salt);
+                await client.query(
+                    `INSERT INTO app_users (username, password_hash, plain_password, full_name, email, role_id, is_active)
+                     VALUES ($1, $2, $3, $4, $5, $6, TRUE)`,
+                    ['Attendance', hashedPwd, 'Attendace@123', 'Attendance Boy', 'attendance@smartschool.com', attRoleId]
+                );
+            }
+        }
+
         const { syncAllSequences } = require('./utils/sequenceSync');
         await syncAllSequences(client);
 
