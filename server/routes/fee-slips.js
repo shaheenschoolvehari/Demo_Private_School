@@ -522,7 +522,9 @@ router.post('/generate', async (req, res) => {
         const insertSlip = async (student, totalAmount, lineItems, isFamilySlip, isTrusted = false, advanceAdjusted = 0) => {
             const hasMulti = monthsArray.length > 1;
             const actualClassId = student.sort_class_id || student.class_id || class_id;
-            const initialStatus = totalAmount <= 0 ? (isTrusted ? 'satteled' : 'paid') : 'unpaid';
+            const initialStatus = totalAmount <= 0
+                ? (isTrusted ? 'satteled' : 'paid')
+                : (advanceAdjusted > 0 ? 'partial' : 'unpaid');
             const slip = await client.query(
                 `INSERT INTO monthly_fee_slips
                     (student_id, family_id, class_id, month, year, due_date, issue_date, total_amount, paid_amount, status, is_family_slip, has_multi_months, months_list, academic_year_id, advance_adjusted)
@@ -1141,6 +1143,10 @@ router.get('/', async (req, res) => {
             const isFamilyAllTrusted = r.family_members.length > 0 && r.family_members.every(m => (m.category || '').toLowerCase().includes('trust'));
             r.is_trusted = isSingleTrusted || isFamilyAllTrusted;
 
+            const slipAdvAdj = parseFloat(r.advance_adjusted || 0);
+            const slipAdvBal = parseFloat(r.advance_balance || 0);
+            const hasSlipAdvance = slipAdvAdj > 0 || slipAdvBal > 0;
+
             if (r.is_trusted) {
                 const nonTuitionHeads = (r.line_items || []).filter(item => {
                     const hn = (item.head_name || '').toLowerCase();
@@ -1153,10 +1159,12 @@ router.get('/', async (req, res) => {
                 r.total_amount = payableTotal;
                 const slipPaid = parseFloat(r.paid_amount || 0);
                 if (payableTotal <= 0 || slipPaid >= payableTotal) {
-                    r.status = 'satteled';
+                    r.status = payableTotal <= 0 ? 'satteled' : 'paid';
                 } else {
-                    r.status = slipPaid > 0 ? 'partial' : 'unpaid';
+                    r.status = (slipPaid > 0 || hasSlipAdvance) ? 'partial' : 'unpaid';
                 }
+            } else if ((r.status || '').toLowerCase() === 'unpaid' && hasSlipAdvance && parseFloat(r.total_amount || 0) > parseFloat(r.paid_amount || 0)) {
+                r.status = 'partial';
             }
         });
 
@@ -1212,6 +1220,8 @@ router.get('/', async (req, res) => {
                 const isExplicitSettled = ['satteled', 'settled'].includes((latestSlip.status || '').toLowerCase());
 
                 const acctPaid = slips.reduce((sum, s) => sum + parseFloat(s.paid_amount || 0), 0);
+                const acctAdvAdj = slips.reduce((sum, s) => sum + parseFloat(s.advance_adjusted || 0), 0);
+                const acctAdvBal = slips.reduce((max, s) => Math.max(max, parseFloat(s.advance_balance || 0)), 0);
                 const acctDue = (isExplicitSettled || isTrustedAccount) ? 0 : Math.max(0, parseFloat(latestSlip.total_amount || 0) - parseFloat(latestSlip.paid_amount || 0));
                 const acctBilled = acctPaid + acctDue;
 
@@ -1222,7 +1232,7 @@ router.get('/', async (req, res) => {
                     settledCount++;
                 } else if (acctDue === 0) {
                     paidCount++;
-                } else if (acctPaid > 0) {
+                } else if (acctPaid > 0 || acctAdvAdj > 0 || acctAdvBal > 0) {
                     partialCount++;
                 } else {
                     unpaidCount++;
@@ -1859,11 +1869,14 @@ router.get('/:id', async (req, res) => {
             const payableTotal = nonTuitionHeads.reduce((sum, item) => sum + parseFloat(item.amount || 0), 0);
             r.total_amount = payableTotal;
             const slipPaid = parseFloat(r.paid_amount || 0);
+            const slipAdv = parseFloat(r.advance_adjusted || 0);
             if (payableTotal <= 0) {
                 r.status = 'satteled';
             } else {
-                r.status = slipPaid >= payableTotal ? 'paid' : slipPaid > 0 ? 'partial' : 'unpaid';
+                r.status = slipPaid >= payableTotal ? 'paid' : (slipPaid > 0 || slipAdv > 0) ? 'partial' : 'unpaid';
             }
+        } else if ((r.status || '').toLowerCase() === 'unpaid' && parseFloat(r.advance_adjusted || 0) > 0 && parseFloat(r.total_amount || 0) > parseFloat(r.paid_amount || 0)) {
+            r.status = 'partial';
         }
 
         let advance_balance = 0;
@@ -1991,7 +2004,8 @@ router.post('/:id/pay', async (req, res) => {
             advanceSurplus = parseFloat((paidNow - slipRemaining).toFixed(2));
             newPaid = total;
         }
-        const newStatus = total <= 0 ? 'satteled' : (newPaid >= total ? 'paid' : newPaid > 0 ? 'partial' : 'unpaid');
+        const totalAdvAdjustedOnSlip = (parseFloat(cur.advance_adjusted || 0) || 0) + advanceUsed;
+        const newStatus = total <= 0 ? 'satteled' : (newPaid >= total ? 'paid' : (newPaid > 0 || totalAdvAdjustedOnSlip > 0) ? 'partial' : 'unpaid');
 
         // If there is advance surplus, credit it to family or student advance_balance
         if (advanceSurplus > 0) {
@@ -2300,7 +2314,8 @@ router.delete('/payments/:payment_id', async (req, res) => {
         const slipTotal = parseFloat(slipData.total_amount) || 0;
         const effectiveCashForSlip = Math.max(0, totalCashRemaining - totalSurplusRemaining);
         const newPaid = Math.min(slipTotal, effectiveCashForSlip);
-        const newStatus = slipTotal <= 0 ? 'satteled' : (newPaid >= slipTotal ? 'paid' : newPaid > 0 ? 'partial' : 'unpaid');
+        const slipAdvAdj = parseFloat(slipData.advance_adjusted) || 0;
+        const newStatus = slipTotal <= 0 ? 'satteled' : (newPaid >= slipTotal ? 'paid' : (newPaid > 0 || slipAdvAdj > 0) ? 'partial' : 'unpaid');
 
         const updated = await client.query(
             'UPDATE monthly_fee_slips SET paid_amount=$1, status=$2 WHERE slip_id=$3 RETURNING *',
@@ -2407,7 +2422,7 @@ router.delete('/payments/:payment_id', async (req, res) => {
                 // The waterfall updates old slips' paid_amount directly (no fee_payments row).
                 // Correct value = only what is in actual fee_payments for each old slip.
                 const oldSlips = await client.query(
-                    `SELECT slip_id, total_amount FROM monthly_fee_slips
+                    `SELECT slip_id, total_amount, COALESCE(advance_adjusted, 0) AS advance_adjusted FROM monthly_fee_slips
                      WHERE family_id = $1
                        AND slip_id  != $2
                        AND (year < $3 OR (year = $3 AND month < $4))`,
@@ -2420,8 +2435,9 @@ router.delete('/payments/:payment_id', async (req, res) => {
                     );
                     const correctPaid = parseFloat(actualRes.rows[0].total);
                     const oldTotal = parseFloat(old.total_amount);
+                    const oldAdvAdj = parseFloat(old.advance_adjusted) || 0;
                     const correctStatus = correctPaid >= oldTotal ? 'paid'
-                        : correctPaid > 0 ? 'partial' : 'unpaid';
+                        : (correctPaid > 0 || oldAdvAdj > 0) ? 'partial' : 'unpaid';
                     await client.query(
                         `UPDATE monthly_fee_slips SET paid_amount=$1, status=$2 WHERE slip_id=$3`,
                         [correctPaid, correctStatus, old.slip_id]
@@ -2680,13 +2696,14 @@ router.patch('/:id/adjust-tuition', async (req, res) => {
 
         const newTotalAmount = parseFloat(sumRes.rows[0].total_amount);
         const totalPaid = parseFloat(slip.paid_amount || 0);
+        const slipAdvAdjusted = parseFloat(slip.advance_adjusted || 0);
 
         let newStatus = 'unpaid';
         if (newTotalAmount <= 0) {
             newStatus = 'satteled';
         } else if (totalPaid >= newTotalAmount) {
             newStatus = 'paid';
-        } else if (totalPaid > 0) {
+        } else if (totalPaid > 0 || slipAdvAdjusted > 0) {
             newStatus = 'partial';
         }
 
@@ -2811,7 +2828,7 @@ router.get('/family-summary/:student_id', async (req, res) => {
             const paidAmount = Number(row.paid_amount || 0);
             const advAdjusted = Number(row.advance_adjusted || 0);
             const advSurplus = Number(row.advance_surplus || 0);
-            const studentStatus = billedAmount <= 0 ? 'satteled' : (advSurplus > 0 ? 'advanced' : (paidAmount >= billedAmount ? 'paid' : (paidAmount > 0 ? 'partial' : 'unpaid')));
+            const studentStatus = billedAmount <= 0 ? 'satteled' : (advSurplus > 0 ? 'advanced' : (paidAmount >= billedAmount ? 'paid' : ((paidAmount > 0 || advAdjusted > 0) ? 'partial' : 'unpaid')));
 
             summary[myKey].family_total_billed += billedAmount;
             summary[myKey].family_total_paid += paidAmount;
@@ -2853,7 +2870,7 @@ router.get('/family-summary/:student_id', async (req, res) => {
                 m.status = 'advanced';
             } else if (m.family_total_paid >= m.family_total_billed) {
                 m.status = 'paid';
-            } else if (m.family_total_paid > 0) {
+            } else if (m.family_total_paid > 0 || m.advance_adjusted > 0) {
                 m.status = 'partial';
             } else {
                 m.status = 'unpaid';
