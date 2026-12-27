@@ -59,7 +59,7 @@ async function buildNotificationFilter(query) {
 
         conditions.push(`(${famSubConditions.join(' OR ')})`);
         conditions.push(`(n.required_permission IS NULL)`);
-        conditions.push(`(n.type NOT IN ('exam_approval', 'staff_attendance', 'admission', 'expense', 'fee_generation', 'student_status', 'general'))`);
+        conditions.push(`(n.type NOT IN ('exam_approval', 'staff_attendance', 'admission', 'expense', 'income', 'fee_generation', 'student_status', 'general'))`);
     } else {
         // ── Staff / Administration / PBAC View ──
         // Deliver alerts based on:
