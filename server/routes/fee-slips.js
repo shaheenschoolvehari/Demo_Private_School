@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const pool = require('../db');
+const { isTuitionHeadName, evaluateMembersTrusted, computeSlipTotalAndStatus } = require('../utils/feeBillingHelpers');
 
 // Helper to get active academic year
 async function getActiveAcademicYear(clientPool) {
@@ -472,8 +473,6 @@ router.post('/generate', async (req, res) => {
             }
         }
 
-<<<<<<< HEAD
-=======
         // Preload all member IDs for target families so cross-class sibling adjustments match reliably
         const familyAllMemberIdsMap = {};
         if (uniqueFamilyIds.length > 0) {
@@ -582,7 +581,6 @@ router.post('/generate', async (req, res) => {
             return matched;
         };
 
->>>>>>> 2fb3e1c (feat(fees): collect Annual Fee at admission desk and auto carry-forward to monthly vouchers)
         // ─── Helper: build line items from plan heads (skips prev_balance handled separately) ─
         const buildLineItems = (personalFee = 0, multiplier = 1, isTrusted = false) => {
             const slipDueDate = due_date ? new Date(due_date) : null;
@@ -751,8 +749,6 @@ router.post('/generate', async (req, res) => {
                 }
             }
 
-<<<<<<< HEAD
-=======
             // ── 2b. Add queued deferred reactivation adjustments (if any) ─────
             const famMatchedAdjs = consumeMatchingAdjustments(fid, familyAllMemberIdsMap[fid] || members.map(m => m.student_id));
             for (const adj of famMatchedAdjs) {
@@ -777,7 +773,6 @@ router.post('/generate', async (req, res) => {
                 });
             }
 
->>>>>>> 2fb3e1c (feat(fees): collect Annual Fee at admission desk and auto carry-forward to monthly vouchers)
             // For Trusted families, tuition is 100% exempt from payable total_amount
             let totalAmount = isFamTrusted
                 ? lineItems.filter(h => {
@@ -811,9 +806,6 @@ router.post('/generate', async (req, res) => {
                 familyAdvanceMap[fid] -= advanceAdjusted;
             }
 
-<<<<<<< HEAD
-            await insertSlip(primary, totalAmount, lineItems, true, isFamTrusted, advanceAdjusted);
-=======
             const famSlipId = await insertSlip(primary, totalAmount, lineItems, true, isFamTrusted, advanceAdjusted);
             if (famMatchedAdjs.length > 0) {
                 await client.query(
@@ -831,7 +823,6 @@ router.post('/generate', async (req, res) => {
                     [famSlipId, famMatchedAnnuals.map(a => a.ledger_id)]
                 );
             }
->>>>>>> 2fb3e1c (feat(fees): collect Annual Fee at admission desk and auto carry-forward to monthly vouchers)
             generatedCount++;
         }
 
@@ -876,8 +867,6 @@ router.post('/generate', async (req, res) => {
                 }
             }
 
-<<<<<<< HEAD
-=======
             // ── 2b. Add queued deferred reactivation adjustments (if any) ─────
             const soloMatchedAdjs = consumeMatchingAdjustments(student.family_id || null, student.student_id);
             for (const adj of soloMatchedAdjs) {
@@ -902,7 +891,6 @@ router.post('/generate', async (req, res) => {
                 });
             }
 
->>>>>>> 2fb3e1c (feat(fees): collect Annual Fee at admission desk and auto carry-forward to monthly vouchers)
             // For Trusted students, tuition is 100% exempt from payable total_amount
             let totalAmount = isSoloTrusted
                 ? lineItems.filter(h => {
@@ -947,9 +935,6 @@ router.post('/generate', async (req, res) => {
                 }
             }
 
-<<<<<<< HEAD
-            await insertSlip(student, totalAmount, lineItems, false, isSoloTrusted, advanceAdjusted);
-=======
             const soloSlipId = await insertSlip(student, totalAmount, lineItems, false, isSoloTrusted, advanceAdjusted);
             if (soloMatchedAdjs.length > 0) {
                 await client.query(
@@ -967,7 +952,6 @@ router.post('/generate', async (req, res) => {
                     [soloSlipId, soloMatchedAnnuals.map(a => a.ledger_id)]
                 );
             }
->>>>>>> 2fb3e1c (feat(fees): collect Annual Fee at admission desk and auto carry-forward to monthly vouchers)
             generatedCount++;
         }
 
@@ -3111,8 +3095,6 @@ router.patch('/:id/adjust-tuition', async (req, res) => {
     }
 });
 
-<<<<<<< HEAD
-=======
 // POST /fee-slips/:id/extra-charge
 // Adds a one-time extra charge either to the current slip (Case A unpaid/partial, Case B paid->partial)
 // or schedules it for a future month in pending_family_adjustments (is_carried_forward = FALSE).
@@ -3484,7 +3466,6 @@ router.delete('/:id/line-items/:item_id', async (req, res) => {
     }
 });
 
->>>>>>> 2fb3e1c (feat(fees): collect Annual Fee at admission desk and auto carry-forward to monthly vouchers)
 // GET /fee-slips/family-summary/:student_id
 router.get('/family-summary/:student_id', async (req, res) => {
     try {
