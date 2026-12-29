@@ -776,7 +776,7 @@ router.post('/generate', async (req, res) => {
                     head_name: 'Advance Fee Adjusted',
                     amount: -advanceAdjusted,
                     is_carried_forward: false,
-                    note: 'Adjusted from previous advance deposit (پیشگی فیس کٹوتی)'
+                    // note: 'Adjusted from previous advance deposit (پیشگی فیس کٹوتی)'
                 });
                 totalAmount = parseFloat((totalAmount - advanceAdjusted).toFixed(2));
 
@@ -897,7 +897,7 @@ router.post('/generate', async (req, res) => {
                     head_name: 'Advance Fee Adjusted',
                     amount: -advanceAdjusted,
                     is_carried_forward: false,
-                    note: 'Adjusted from previous advance deposit (پیشگی فیس کٹوتی)'
+                    // note: 'Adjusted from previous advance deposit (پیشگی فیس کٹوتی)'
                 });
                 totalAmount = parseFloat((totalAmount - advanceAdjusted).toFixed(2));
 
