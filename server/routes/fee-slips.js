@@ -1,34 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const pool = require('../db');
-const { getClassSeniorityRank, isTuitionHeadName, evaluateMembersTrusted, computeSlipTotalAndStatus } = require('../utils/feeBillingHelpers');
-
-// Helper to get active academic year
-async function getActiveAcademicYear(clientPool) {
-    let yearRes = await clientPool.query(
-        `SELECT id, year_name, is_active, status, start_date, end_date
-         FROM academic_years
-         WHERE is_active = TRUE OR status = 'active'
-         ORDER BY id ASC
-         LIMIT 1`
-    );
-
-    if (yearRes.rows.length === 0) {
-        yearRes = await clientPool.query(
-            `SELECT id, year_name, is_active, status, start_date, end_date
-             FROM academic_years
-             ORDER BY id ASC
-             LIMIT 1`
-        );
-        if (yearRes.rows.length > 0) {
-            await clientPool.query(`UPDATE academic_years SET is_active = TRUE, status = 'active' WHERE id = $1`, [yearRes.rows[0].id]);
-            yearRes.rows[0].is_active = true;
-            yearRes.rows[0].status = 'active';
-        }
-    }
-
-    return yearRes.rows[0] || null;
-}
+const { getClassSeniorityRank, isTuitionHeadName, evaluateMembersTrusted, computeSlipTotalAndStatus, getActiveAcademicYear, buildAcademicMonthsMap, extractCalendarYearMonth } = require('../utils/feeBillingHelpers');
 
 // Helper to attach class exam fee collections to slips and line items,
 // and deduct the class-collected portion from the monthly fee voucher's exam head and total bill
@@ -179,7 +152,12 @@ router.post('/generate', async (req, res) => {
         let actualYear = parseInt(year, 10);
 
         if (targetYearId) {
-            const yearCheck = await client.query('SELECT id, year_name, is_active, status, start_date, end_date FROM academic_years WHERE id = $1', [targetYearId]);
+            const yearCheck = await client.query(
+                `SELECT id, year_name, is_active, status, start_date, end_date,
+                        start_date::text AS start_date_str, end_date::text AS end_date_str
+                 FROM academic_years WHERE id = $1`,
+                [targetYearId]
+            );
             if (yearCheck.rows.length > 0) {
                 const yRow = yearCheck.rows[0];
                 if (yRow.is_active === false) {
@@ -187,14 +165,14 @@ router.post('/generate', async (req, res) => {
                         error: `Fiscal/Academic Year (${yRow.year_name}) is closed. New fee slips cannot be generated for closed sessions.`
                     });
                 }
-                if (yRow.start_date && yRow.end_date) {
-                    const startD = new Date(yRow.start_date);
-                    const endD = new Date(yRow.end_date);
+                if ((yRow.start_date_str || yRow.start_date) && (yRow.end_date_str || yRow.end_date)) {
+                    const startYM = extractCalendarYearMonth(yRow.start_date, yRow.start_date_str);
+                    const endYM = extractCalendarYearMonth(yRow.end_date, yRow.end_date_str);
                     const validMonthMap = new Map(); // monthNumber -> calendarYear
-                    let cY = startD.getFullYear();
-                    let cM = startD.getMonth() + 1;
-                    const eY = endD.getFullYear();
-                    const eM = endD.getMonth() + 1;
+                    let cY = startYM.year;
+                    let cM = startYM.month;
+                    const eY = endYM.year;
+                    const eM = endYM.month;
 
                     let iter = 0;
                     while ((cY < eY || (cY === eY && cM <= eM)) && iter < 24) {
@@ -212,7 +190,7 @@ router.post('/generate', async (req, res) => {
                         const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
                         const invalidNames = invalidMonths.map(m => MONTH_NAMES[m - 1]).join(', ');
                         return res.status(400).json({
-                            error: `Selected month(s) (${invalidNames}) fall outside the active academic year duration (${MONTH_NAMES[startD.getMonth()]} ${startD.getFullYear()} – ${MONTH_NAMES[endD.getMonth()]} ${endD.getFullYear()}). Fee slips can only be generated for months within this academic session.`
+                            error: `Selected month(s) (${invalidNames}) fall outside the active academic year duration (${MONTH_NAMES[startYM.month - 1]} ${startYM.year} – ${MONTH_NAMES[endYM.month - 1]} ${endYM.year}). Fee slips can only be generated for months within this academic session.`
                         });
                     }
 
@@ -225,42 +203,40 @@ router.post('/generate', async (req, res) => {
 
         const monthsArray = rawMonths.map(Number).sort((a, b) => a - b); // sorted ascending
 
-        // SECURITY CHECK: Only block if DIRECT slips already exist for students in this class.
-        // Cross-class family coverage (sibling's slip in a higher class) is NOT a reason to block —
-        // the generation loops handle that gracefully by checking family_id and skipping with skippedCount++.
-        const checkQuery = `
-            SELECT DISTINCT month, months_list
-            FROM monthly_fee_slips mfs
-            WHERE (year = $2 OR (academic_year_id = $4 AND $4 IS NOT NULL))
-              AND (
-                 month = ANY($3::int[]) 
-                 OR 
-                 $3::int[] && months_list
-              )
-              AND (
-                mfs.class_id = $1
-                OR mfs.student_id IN (
-                    SELECT student_id FROM students 
-                    WHERE class_id = $1 AND status = 'Active'
-                )
-              )
-        `;
-        const checkRes = await client.query(checkQuery, [class_id, actualYear, monthsArray, targetYearId]);
-        if (checkRes.rows.length > 0) {
-            await client.query('ROLLBACK');
-            let conflictingSet = new Set();
-            for (const r of checkRes.rows) {
-                if (r.months_list && r.months_list.length > 0) {
-                    r.months_list.forEach(m => conflictingSet.add(m));
-                } else {
-                    conflictingSet.add(r.month);
+        // SECURITY CHECK: Only block if slips already exist for this class
+        // unless caller explicitly requests missing_only mode (e.g. mid-month reactivation before batch run).
+        const isMissingOnlyMode = req.body.mode === 'missing_only';
+        if (!isMissingOnlyMode) {
+            const checkQuery = `
+                SELECT DISTINCT month, months_list
+                FROM monthly_fee_slips mfs
+                WHERE (year = $2 OR (academic_year_id = $4 AND $4 IS NOT NULL))
+                  AND (
+                     month = ANY($3::int[]) 
+                     OR 
+                     $3::int[] && months_list
+                  )
+                  AND mfs.class_id = $1
+            `;
+            const checkRes = await client.query(checkQuery, [class_id, actualYear, monthsArray, targetYearId]);
+            if (checkRes.rows.length > 0) {
+                await client.query('ROLLBACK');
+                let conflictingSet = new Set();
+                for (const r of checkRes.rows) {
+                    if (r.months_list && r.months_list.length > 0) {
+                        r.months_list.forEach(m => conflictingSet.add(m));
+                    } else {
+                        conflictingSet.add(r.month);
+                    }
                 }
+                const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+                const conflictingMonths = [...conflictingSet]
+                    .filter(m => monthsArray.includes(m))
+                    .sort((a, b) => a - b)
+                    .map(m => MONTH_NAMES[m - 1] || m)
+                    .join(', ');
+                return res.status(400).json({ error: `Cannot generate. The following month(s) are already generated for this class: ${conflictingMonths}. Please select only ungenerated months or undo the existing ones first.` });
             }
-            const conflictingMonths = [...conflictingSet]
-                .filter(m => monthsArray.includes(m))
-                .sort((a, b) => a - b)
-                .join(', ');
-            return res.status(400).json({ error: `Cannot generate. The following month(s) are already generated for this class: ${conflictingMonths}. Please select only ungenerated months or undo the existing ones first.` });
         }
 
         const firstMonth = monthsArray[0];
@@ -270,8 +246,8 @@ router.post('/generate', async (req, res) => {
         // Build a human-readable label like "Feb 2026" or "Feb – Mar 2026"
         const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
         const monthLabel = monthsCount === 1
-            ? `${MONTH_NAMES[firstMonth - 1]} ${year}`
-            : `${MONTH_NAMES[firstMonth - 1]} – ${MONTH_NAMES[lastMonth - 1]} ${year}`;
+            ? `${MONTH_NAMES[firstMonth - 1]} ${actualYear}`
+            : `${MONTH_NAMES[firstMonth - 1]} – ${MONTH_NAMES[lastMonth - 1]} ${actualYear}`;
 
         // For backward compat let month = firstMonth when needed
         const month = firstMonth;
@@ -1002,7 +978,7 @@ router.get('/available-months', async (req, res) => {
     try {
         const { year, class_id, academic_year_id } = req.query;
         const activeYear = await getActiveAcademicYear(pool);
-        let query = 'SELECT DISTINCT COALESCE(months_list, ARRAY[month]) AS months_array FROM monthly_fee_slips WHERE 1=1';
+        let query = 'SELECT DISTINCT COALESCE(months_list, ARRAY[month]) AS months_array, year FROM monthly_fee_slips WHERE 1=1';
         let params = [];
         if (year) {
             params.push(year);
@@ -1029,10 +1005,10 @@ router.get('/available-months', async (req, res) => {
             let lbl = arr.length === 1
                 ? MONTH_NAMES[arr[0] - 1]
                 : `${MONTH_NAMES[arr[0] - 1]} - ${MONTH_NAMES[arr[arr.length - 1] - 1]}`;
-            return { value: val, label: lbl, months: arr };
+            return { value: val, label: lbl, months: arr, year: r.year };
         });
 
-        data.sort((a, b) => a.months[0] - b.months[0]);
+        data.sort((a, b) => ((a.year || 0) - (b.year || 0)) || (a.months[0] - b.months[0]));
 
         res.json({ months: data });
     } catch (err) { res.status(500).json({ error: err.message }); }
